@@ -61,6 +61,15 @@ export function parseBuildProp(content: string): Record<string, string> {
   return result;
 }
 
+const ROM_IDENTITY_ONLY_REGEX =
+  /ro\.(miui|hyperos|lineage|crdroid|evolution|lunaris|oplus|coloros|pixel|custom)\.|^ro\.build\.(display\.id|description|version\.incremental|id|tags|type|date|user|host)|^ro\.(system|system_ext|product)\.build\.(id|tags|type|version\.incremental|date)/i;
+
+const DEVICE_IDENTITY_BASE_REGEX =
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.(model|device|name|brand|manufacturer|marketname|cert|mod_device)$|^ro\.build\.product$/i;
+
+const HARDWARE_BASE_REGEX =
+  /ro\.hardware|ro\.soc|ro\.board\.platform|ro\.chipname|ro\.arch|ro\.vendor\.|persist\.vendor\.|ro\.product\.board|ro\.config\.(vc_call|ringtone|notification|alarm)|ro\.netflix\.bsp_rev|ro\.surface_flinger|debug\.sf\.|ro\.sf\.lcd_density|ro\.vendor\.display|persist\.sys\.sf\./i;
+
 export function classifyPropKey(key: string): {
   category: PropCategory;
   isProtected: boolean;
@@ -71,22 +80,33 @@ export function classifyPropKey(key: string): {
       return { category: 'protected', isProtected: true, riskReason: rule.reason };
     }
   }
-  if (/lcd_density|sf\.|display|refresh_rate|color_mode|hdr|hwui/i.test(key)) {
+  if (/lcd_density|override_density|\.density$|sf\.|display|refresh_rate|color_mode|color_saturation|hdr|hwui/i.test(key)) {
     return { category: 'display', isProtected: false };
   }
-  if (/audio|camera|media\.|vendor\.audio|persist\.vendor\.camera|codec|c2\./i.test(key)) {
+  if (/audio|camera|media\.|vendor\.audio|persist\.vendor\.camera|codec|c2\.|dolby|voice/i.test(key)) {
     return { category: 'media', isProtected: false };
   }
-  if (/telephony|ril\.|radio|ims|wifi|bluetooth|bt\.|net\./i.test(key)) {
+  if (/telephony|ril\.|radio|ims|wifi|bluetooth|bt\.|nfc|net\./i.test(key)) {
     return { category: 'network', isProtected: false };
   }
-  if (/fingerprint|ro\.product\.(model|device|name|brand|manufacturer)|description/i.test(key)) {
+  if (DEVICE_IDENTITY_BASE_REGEX.test(key)) {
     return { category: 'identity', isProtected: false };
   }
-  if (/ro\.hardware|ro\.soc|ro\.board|ro\.chipname|ro\.arch|ro\.vendor\.|persist\.vendor\./i.test(key)) {
+  if (ROM_IDENTITY_ONLY_REGEX.test(key) || /fingerprint/i.test(key)) {
+    return { category: 'identity', isProtected: false };
+  }
+  if (HARDWARE_BASE_REGEX.test(key)) {
     return { category: 'hardware', isProtected: false };
   }
   return { category: 'runtime', isProtected: false };
+}
+
+export function isDeviceIdentityKey(key: string): boolean {
+  return DEVICE_IDENTITY_BASE_REGEX.test(key);
+}
+
+export function isRomCoreKey(key: string): boolean {
+  return ROM_IDENTITY_ONLY_REGEX.test(key);
 }
 
 export function recommendPropDecision(
@@ -96,29 +116,50 @@ export function recommendPropDecision(
   status: PropDiffStatus,
   config: Pick<
     BuildPropConfig,
-    'protectSystemApi' | 'preserveTargetFingerprint' | 'syncDisplayDensity' | 'syncHardwareProps'
+    | 'protectSystemApi'
+    | 'preserveTargetFingerprint'
+    | 'preferBaseDeviceIdentity'
+    | 'syncDisplayDensity'
+    | 'syncHardwareProps'
   >
 ): PropDecision {
-  if (status === 'identical' || status === 'only_target') {
+  if (status === 'identical') {
     return 'keep_target';
   }
+  // 1) Critical Android boot / API / SDK / VNDK / ABI / Treble keys MUST stay on Target
   if (isProtected && config.protectSystemApi) {
+    return status === 'only_base' ? 'use_base' : 'keep_target';
+  }
+  // 2) Device identity shown in Settings > About phone (model, device, marketname, brand, manufacturer)
+  //    MUST prefer BASE (e.g. tucana instead of raphael) when present in Base!
+  if (isDeviceIdentityKey(key) && config.preferBaseDeviceIdentity) {
+    return status === 'only_target' ? 'keep_target' : 'use_base';
+  }
+  // 3) Debug / log properties stay on Target unless only in Base
+  if (/debug\..*log|disableadblogs|enableadblogs|log\.tag|logd|persist\.sys\.usb/i.test(key)) {
+    return status === 'only_base' ? 'keep_target' : 'keep_target';
+  }
+  // 4) ROM version/UI/build display & fingerprint stay on Target (keeps ROM functioning & features intact)
+  if (isRomCoreKey(key)) {
     return 'keep_target';
   }
-  if (category === 'identity' && config.preserveTargetFingerprint) {
-    return 'keep_target';
+  if (/fingerprint/i.test(key)) {
+    return config.preserveTargetFingerprint ? 'keep_target' : status === 'only_target' ? 'keep_target' : 'use_base';
   }
+  // 5) Display DPI / screen / color / refresh rate -> BASE (physical screen matches Base!)
   if (category === 'display' && config.syncDisplayDensity) {
-    return 'use_base';
+    return status === 'only_target' ? 'keep_target' : 'use_base';
   }
-  if (category === 'hardware' && config.syncHardwareProps) {
-    return 'use_base';
+  // 6) Hardware / SoC / vendor / audio / camera / radio / telephony / Wi-Fi / BT / NFC -> BASE
+  if ((category === 'hardware' || category === 'media' || category === 'network') && config.syncHardwareProps) {
+    return status === 'only_target' ? 'keep_target' : 'use_base';
   }
-  if (category === 'media' || category === 'network') {
-    // Hardware-coupled properties usually follow the BASE vendor/system stack
-    return 'use_base';
+  // 7) Any property only present in Target (ROM features) stays on Target
+  if (status === 'only_target') {
+    return 'keep_target';
   }
-  if (/debug\.|ro\.log|persist\.sys\.usb/i.test(key)) {
+  // 8) Non-critical properties present ONLY in Base default to Target unless hardware/identity
+  if (status === 'only_base') {
     return 'keep_target';
   }
   return 'keep_target';
@@ -132,6 +173,7 @@ export function diffBuildProps(
     | 'targetPartitions'
     | 'protectSystemApi'
     | 'preserveTargetFingerprint'
+    | 'preferBaseDeviceIdentity'
     | 'syncDisplayDensity'
     | 'syncHardwareProps'
   >
@@ -181,7 +223,11 @@ export function applyAutoRecommendations(
   items: PropDiffItem[],
   config: Pick<
     BuildPropConfig,
-    'protectSystemApi' | 'preserveTargetFingerprint' | 'syncDisplayDensity' | 'syncHardwareProps'
+    | 'protectSystemApi'
+    | 'preserveTargetFingerprint'
+    | 'preferBaseDeviceIdentity'
+    | 'syncDisplayDensity'
+    | 'syncHardwareProps'
   >
 ): PropDiffItem[] {
   return items.map((item) => {
@@ -213,12 +259,83 @@ export function detectSdkRegression(items: PropDiffItem[]): PropDiffItem[] {
   });
 }
 
-export function serializeMergedBuildProp(items: PropDiffItem[], partition: PartitionName): string {
-  const header = [
-    `# Généré par MyPorter — Partition: ${partition}`,
-    '# Fusion chirurgicale Base -> Cible (garde-fous Android 12-17 actifs)',
-    '',
-  ];
+/**
+ * Patch an original build.prop text 100% preserving its exact structure:
+ * - Zero comments added, zero lines reordered
+ * - Unchanged keys, comments, and blank lines stay byte-for-byte identical
+ * - Only changed keys (use_base / custom) get their value replaced in-place
+ * - New keys (only_base chosen as use_base) are appended cleanly at the end
+ */
+export function patchBuildPropContentExact(
+  originalContent: string,
+  replacements: Record<string, string>,
+  additions: Record<string, string> = {}
+): string {
+  const eol = originalContent.includes('\r\n') ? '\r\n' : '\n';
+  const lines = originalContent.split(/\r?\n/);
+  const replacedKeys = new Set<string>();
+
+  const outLines = lines.map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return line;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) return line;
+    const rawKey = line.slice(0, eqIdx).trim();
+    if (Object.prototype.hasOwnProperty.call(replacements, rawKey)) {
+      replacedKeys.add(rawKey);
+      const keyPrefix = line.slice(0, eqIdx + 1);
+      return `${keyPrefix}${replacements[rawKey]}`;
+    }
+    return line;
+  });
+
+  const toAppend: string[] = [];
+  for (const [k, v] of Object.entries(additions)) {
+    if (!replacedKeys.has(k)) {
+      toAppend.push(`${k}=${v}`);
+    }
+  }
+
+  if (toAppend.length > 0) {
+    // Keep clean single trailing newline before appending new entries
+    while (outLines.length > 0 && outLines[outLines.length - 1] === '') {
+      outLines.pop();
+    }
+    outLines.push(...toAppend);
+    outLines.push('');
+  }
+
+  return outLines.join(eol);
+}
+
+export function serializeMergedBuildProp(
+  items: PropDiffItem[],
+  partition: PartitionName,
+  originalRawContent?: string
+): string {
+  const replacements: Record<string, string> = {};
+  const additions: Record<string, string> = {};
+
+  for (const item of items) {
+    if (item.partition !== partition) continue;
+    let desired: string | null = null;
+    if (item.decision === 'keep_target') desired = item.targetValue;
+    else if (item.decision === 'use_base') desired = item.baseValue;
+    else if (item.decision === 'custom') desired = item.customValue ?? item.targetValue;
+    if (desired === null || desired === undefined) continue;
+
+    if (item.targetValue === null) {
+      additions[item.key] = desired;
+    } else if (desired !== item.targetValue) {
+      replacements[item.key] = desired;
+    }
+  }
+
+  if (originalRawContent && originalRawContent.trim().length > 0) {
+    return patchBuildPropContentExact(originalRawContent, replacements, additions);
+  }
+
+  // Fallback when no original file text is provided (preserve pure key=value lines, NO comments!)
   const lines: string[] = [];
   for (const item of items) {
     if (item.partition !== partition) continue;
@@ -230,7 +347,33 @@ export function serializeMergedBuildProp(items: PropDiffItem[], partition: Parti
       lines.push(`${item.key}=${value}`);
     }
   }
-  return [...header, ...lines].join('\n') + '\n';
+  return lines.join('\n') + '\n';
+}
+
+export function buildBuildPropPatchPayload(items: PropDiffItem[]): {
+  replacements: Record<string, Record<string, string>>;
+  additions: Record<string, Record<string, string>>;
+} {
+  const replacements: Record<string, Record<string, string>> = {};
+  const additions: Record<string, Record<string, string>> = {};
+
+  for (const item of items) {
+    let desired: string | null = null;
+    if (item.decision === 'keep_target') desired = item.targetValue;
+    else if (item.decision === 'use_base') desired = item.baseValue;
+    else if (item.decision === 'custom') desired = item.customValue ?? item.targetValue;
+    if (desired === null || desired === undefined) continue;
+
+    if (item.targetValue === null) {
+      additions[item.partition] ??= {};
+      additions[item.partition][item.key] = desired;
+    } else if (desired !== item.targetValue) {
+      replacements[item.partition] ??= {};
+      replacements[item.partition][item.key] = desired;
+    }
+  }
+
+  return { replacements, additions };
 }
 
 export function explainPropForHumans(item: PropDiffItem): {
@@ -334,10 +477,10 @@ export function explainPropForHumans(item: PropDiffItem): {
       humanWhy: 'Sert à identifier la version logicielle (et influe sur Play Integrity / mises à jour).',
     };
   }
-  if (/model|device|brand|manufacturer|product\.name/.test(k)) {
+  if (/model|device|brand|manufacturer|marketname|product\.name/.test(k)) {
     return {
-      humanTitle: 'Nom / modèle du téléphone',
-      humanWhy: 'Contrôle le nom affiché dans À propos du téléphone et la reconnaissance par les applis.',
+      humanTitle: 'Nom / modèle du téléphone (Paramètres)',
+      humanWhy: 'C’est ce que vous voyez dans Paramètres > À propos du téléphone. Prendre la Base affiche votre vrai appareil (ex. tucana au lieu de raphael) sans casser la ROM.',
     };
   }
   if (/security_patch/.test(k)) {

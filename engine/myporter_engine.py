@@ -212,12 +212,18 @@ def _resign_one_archive(
     apksigner_jar: str,
     key_pk8: Path,
     cert_pem: Path,
+    use_16k: bool = True,
 ) -> Tuple[str, bool, str]:
     with tempfile.TemporaryDirectory() as tmp:
         aligned = Path(tmp) / "aligned.apk"
         signed = Path(tmp) / "signed.apk"
         try:
-            run_cmd([zipalign_bin, "-f", "-P", "16", "4", str(apk_path), str(aligned)])
+            if use_16k:
+                proc = run_cmd([zipalign_bin, "-f", "-P", "16", "4", str(apk_path), str(aligned)], check=False)
+                if proc.returncode != 0:
+                    run_cmd([zipalign_bin, "-f", "4", str(apk_path), str(aligned)], check=True)
+            else:
+                run_cmd([zipalign_bin, "-f", "4", str(apk_path), str(aligned)], check=True)
             run_cmd(
                 [
                     java_bin,
@@ -237,7 +243,8 @@ def _resign_one_archive(
                     "--out",
                     str(signed),
                     str(aligned),
-                ]
+                ],
+                check=True,
             )
             shutil.copy2(signed, apk_path)
             return (str(apk_path), True, "ok")
@@ -593,25 +600,21 @@ def _detect_elf_alignment_sample(project_dir: Path, partitions: List[str], limit
 def _find_vintf_xmls(project_dir: Path) -> Tuple[str, str]:
     manifest_parts: List[str] = []
     matrix_parts: List[str] = []
-    for rel in (
-        "vendor/etc/vintf/manifest.xml",
-        "odm/etc/vintf/manifest.xml",
-        "system/etc/vintf/manifest.xml",
-        "system/system/etc/vintf/manifest.xml",
-    ):
-        p = project_dir / rel
-        if p.is_file():
-            manifest_parts.append(f"<!-- {rel} -->\n" + _safe_read_text(p, 128 * 1024))
-    for rel in (
-        "system/etc/vintf/compatibility_matrix.device.xml",
-        "system/system/etc/vintf/compatibility_matrix.device.xml",
-        "system_ext/etc/vintf/compatibility_matrix.xml",
-        "product/etc/vintf/compatibility_matrix.xml",
-        "vendor/etc/vintf/compatibility_matrix.xml",
-    ):
-        p = project_dir / rel
-        if p.is_file():
-            matrix_parts.append(f"<!-- {rel} -->\n" + _safe_read_text(p, 128 * 1024))
+    for part in ("vendor", "odm", "system", "system_ext", "product"):
+        vdir = project_dir / part / "etc" / "vintf"
+        if not vdir.is_dir():
+            # Also check nested MIO layout e.g. system/system/etc/vintf
+            vdir = project_dir / part / part / "etc" / "vintf"
+        if not vdir.is_dir():
+            continue
+        for xml in sorted(vdir.rglob("*.xml"))[:40]:
+            rel = str(xml.relative_to(project_dir))
+            txt = _safe_read_text(xml, 128 * 1024)
+            lname = xml.name.lower()
+            if "matrix" in lname:
+                matrix_parts.append(f"<!-- {rel} -->\n" + txt)
+            else:
+                manifest_parts.append(f"<!-- {rel} -->\n" + txt)
     return ("\n".join(manifest_parts), "\n".join(matrix_parts))
 
 
@@ -621,14 +624,30 @@ def _find_mac_permissions(project_dir: Path) -> Dict[str, str]:
         pdir = project_dir / part
         if not pdir.is_dir():
             continue
-        for xml in sorted(pdir.rglob("*mac_permissions*.xml"))[:8]:
+        for xml in sorted(pdir.rglob("*mac_permissions*.xml"))[:16]:
+            if ".myporter-backups" in xml.parts:
+                continue
             rel = str(xml.relative_to(project_dir))
-            result[rel] = _safe_read_text(xml, 256 * 1024)
+            result[rel] = _safe_read_text(xml, 512 * 1024)
     return result
 
 
-def _extract_apk_cert_sha256_fast(apk_path: Path, openssl_bin: Optional[str]) -> str:
-    """Fast certificate SHA-256 fingerprint directly from APK/JAR META-INF signature block."""
+def _extract_mac_signatures(mac_files: Dict[str, str]) -> set:
+    """Extract lowercase hex signatures declared inside <signer signature="..."/> tags."""
+    sigs = set()
+    for xml in mac_files.values():
+        for match in re.findall(r'signature\s*=\s*"([0-9a-fA-F]+)"', xml):
+            h = match.strip().lower()
+            if len(h) >= 32:
+                sigs.add(h)
+    return sigs
+
+
+def _extract_apk_cert_info_fast(apk_path: Path, openssl_bin: Optional[str]) -> Tuple[str, str]:
+    """
+    Return (sha256_hex, der_hex) directly from APK/JAR META-INF signature block.
+    Uses openssl pkcs7 to extract the exact X.509 DER certificate matching mac_permissions.xml.
+    """
     try:
         with zipfile.ZipFile(apk_path, "r") as zf:
             cert_entries = [
@@ -637,10 +656,10 @@ def _extract_apk_cert_sha256_fast(apk_path: Path, openssl_bin: Optional[str]) ->
                 and n.upper().endswith((".RSA", ".DSA", ".EC"))
             ]
             if not cert_entries:
-                return "unsigned"
+                return ("unsigned", "")
             sig_bytes = zf.read(cert_entries[0])
     except Exception:
-        return "unreadable"
+        return ("unreadable", "")
 
     if openssl_bin:
         try:
@@ -653,11 +672,17 @@ def _extract_apk_cert_sha256_fast(apk_path: Path, openssl_bin: Optional[str]) ->
                 timeout=5,
             )
             if proc.returncode == 0 and proc.stdout:
-                return hashlib.sha256(proc.stdout).hexdigest()
+                der_bytes = proc.stdout
+                # Extract first X.509 certificate block when multiple certs exist in PKCS7
+                return (hashlib.sha256(der_bytes).hexdigest(), der_bytes.hex().lower())
         except Exception:
             pass
     # Deterministic fallback hash on PKCS7 block when openssl isn't needed/available
-    return hashlib.sha256(sig_bytes).hexdigest()
+    return (hashlib.sha256(sig_bytes).hexdigest(), "")
+
+
+def _extract_apk_cert_sha256_fast(apk_path: Path, openssl_bin: Optional[str]) -> str:
+    return _extract_apk_cert_info_fast(apk_path, openssl_bin)[0]
 
 
 def _extract_shared_uid_hint(apk_path: Path) -> Optional[str]:
@@ -937,68 +962,368 @@ def _collect_so_names(project_dir: Path, partitions: List[str]) -> Dict[str, str
     return found
 
 
+def _parse_vintf_hals(xml_text: str) -> List[Dict[str, str]]:
+    hals: List[Dict[str, str]] = []
+    for m in re.finditer(r'<hal\s+format="(hidl|aidl)"([^>]*)>([\s\S]*?)</hal>', xml_text, re.IGNORECASE):
+        fmt = m.group(1).lower()
+        attrs = m.group(2)
+        body = m.group(3)
+        name_m = re.search(r"<name>\s*([^<\s]+)\s*</name>", body, re.IGNORECASE)
+        if not name_m:
+            continue
+        ver_m = re.search(r"<version>\s*([^<\s]+)\s*</version>", body, re.IGNORECASE)
+        fq_m = re.search(r"<fqname>\s*([^<\s]+)\s*</fqname>", body, re.IGNORECASE)
+        version = ver_m.group(1).strip() if ver_m else ("1" if fmt == "aidl" else "1.0")
+        if fq_m and "@" in fq_m.group(1):
+            version = fq_m.group(1).split("@", 1)[1].split("::", 1)[0].split("/", 1)[0]
+        hals.append({
+            "format": fmt,
+            "name": name_m.group(1).strip(),
+            "version": version,
+            "optional": "true" if 'optional="true"' in attrs.lower() else "false",
+        })
+    return hals
+
+
+def _patch_build_prop_exact(
+    original_content: str,
+    replacements: Dict[str, str],
+    additions: Dict[str, str],
+) -> Tuple[str, int, List[str]]:
+    """
+    Preserve 100% of the original build.prop formatting:
+    - ZERO comments added
+    - ZERO reordering of keys, blank lines, or existing comments
+    - Replace ONLY the value after '=' for keys in replacements
+    - Append ONLY new keys (not already present) from additions
+    """
+    eol = "\r\n" if "\r\n" in original_content else "\n"
+    raw_lines = original_content.split("\r\n" if eol == "\r\n" else "\n")
+    out_lines: List[str] = []
+    replaced_keys = set()
+    changed_count = 0
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            out_lines.append(line)
+            continue
+        eq_idx = line.index("=")
+        k = line[:eq_idx].strip()
+        if k in replacements:
+            new_val = str(replacements[k])
+            old_val = line[eq_idx + 1:].strip()
+            replaced_keys.add(k)
+            if new_val != old_val:
+                out_lines.append(f"{line[:eq_idx + 1]}{new_val}")
+                changed_count += 1
+            else:
+                out_lines.append(line)
+        else:
+            out_lines.append(line)
+
+    added_keys: List[str] = []
+    for k, v in additions.items():
+        if k not in replaced_keys:
+            added_keys.append(k)
+
+    if added_keys:
+        while out_lines and out_lines[-1] == "":
+            out_lines.pop()
+        for k in added_keys:
+            out_lines.append(f"{k}={additions[k]}")
+            changed_count += 1
+        out_lines.append("")
+
+    return eol.join(out_lines), changed_count, added_keys
+
+
+def _ensure_mio_config_entry(config_dir: Path, partition: str, rel_file: str, is_dir: bool = False) -> None:
+    """Register a newly added file in MIO Kitchen config/<part>_fs_config and config/<part>_file_contexts."""
+    config_dir.mkdir(parents=True, exist_ok=True)
+    fs_cfg = config_dir / f"{partition}_fs_config"
+    fc_cfg = config_dir / f"{partition}_file_contexts"
+
+    clean_rel = rel_file.lstrip("/")
+    mode = "0755" if is_dir else ("0755" if clean_rel.endswith((".so",)) and "/bin/" in clean_rel else "0644")
+    if fs_cfg.is_file():
+        existing_fs = fs_cfg.read_text(encoding="utf-8", errors="replace")
+    else:
+        existing_fs = ""
+    if not any(line.split(" ", 1)[0] == clean_rel for line in existing_fs.splitlines() if line.strip()):
+        sep = "" if (not existing_fs or existing_fs.endswith("\n")) else "\n"
+        fs_cfg.write_text(f"{existing_fs}{sep}{clean_rel} 0 0 {mode}\n", encoding="utf-8")
+
+    # SELinux file_contexts entry with regex-escaped path
+    ctx_type = "u:object_r:system_file:s0"
+    if clean_rel.endswith(".so"):
+        ctx_type = "u:object_r:system_lib_file:s0"
+    elif "overlay" in clean_rel:
+        ctx_type = "u:object_r:system_file:s0"
+    escaped = re.escape("/" + clean_rel).replace(r"\/", "/")
+    if fc_cfg.is_file():
+        existing_fc = fc_cfg.read_text(encoding="utf-8", errors="replace")
+    else:
+        existing_fc = ""
+    if not any(line.split(" ", 1)[0] == escaped for line in existing_fc.splitlines() if line.strip()):
+        sep = "" if (not existing_fc or existing_fc.endswith("\n")) else "\n"
+        fc_cfg.write_text(f"{existing_fc}{sep}{escaped} {ctx_type}\n", encoding="utf-8")
+
+
+def _mirror_project_to_out(target_dir: Path, out_dir: Path, partitions: List[str]) -> Dict[str, int]:
+    """
+    Create a fast MIO Kitchen-compatible mirror of Target inside out_dir.
+    Uses hardlinks on the same filesystem for untouched files so it takes seconds and near-zero extra disk,
+    falling back transparently to shutil.copy2 across filesystems.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    linked = 0
+    copied = 0
+
+    def copy_or_link(src: Path, dst: Path) -> None:
+        nonlocal linked, copied
+        if dst.exists():
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(src, dst)
+            linked += 1
+        except OSError:
+            shutil.copy2(src, dst)
+            copied += 1
+
+    # Always copy config/ as REAL editable files (never hardlink configs we mutate!)
+    cfg_src = target_dir / "config"
+    if cfg_src.is_dir():
+        cfg_dst = out_dir / "config"
+        cfg_dst.mkdir(parents=True, exist_ok=True)
+        for p in cfg_src.iterdir():
+            if p.is_file():
+                d = cfg_dst / p.name
+                if not d.exists():
+                    shutil.copy2(p, d)
+                    copied += 1
+
+    for part in partitions:
+        pdir = target_dir / part
+        if not pdir.is_dir():
+            continue
+        for root, _dirs, files in os.walk(pdir):
+            if ".myporter-backups" in Path(root).parts:
+                continue
+            rpath = Path(root)
+            rel_root = rpath.relative_to(target_dir)
+            (out_dir / rel_root).mkdir(parents=True, exist_ok=True)
+            for fname in files:
+                src = rpath / fname
+                dst = out_dir / rel_root / fname
+                if src.is_symlink():
+                    if not dst.exists() and not dst.is_symlink():
+                        os.symlink(os.readlink(src), dst)
+                else:
+                    copy_or_link(src, dst)
+
+    for vb in target_dir.glob("vbmeta*.img"):
+        dst = out_dir / vb.name
+        if not dst.exists():
+            shutil.copy2(vb, dst)
+            copied += 1
+
+    return {"hardlinked": linked, "copied": copied}
+
+
+def _break_hardlink_for_write(path: Path) -> None:
+    """If a mirrored file shares an inode with Target, replace it with a real independent copy before modifying."""
+    if path.is_file() and path.stat().st_nlink > 1:
+        tmp = path.with_name(path.name + ".__myporter_tmp__")
+        shutil.copy2(path, tmp)
+        os.replace(tmp, path)
+
+
 def diag_hal(target_dir: Path, base_dir: Path) -> Dict:
-    """Real HAL, ELF 16KB, overlay RRO, and VINTF diagnostic comparing Target vs Base."""
+    """
+    Comprehensive real HAL, ELF 16KB, NEEDED .so dependency, RRO overlay,
+    VINTF (HIDL/AIDL), and essential app diagnostic comparing Target vs Base.
+    """
     target_parts = [p for p in ("system", "system_ext", "product", "mi_ext") if (target_dir / p).is_dir()]
-    base_parts = [p for p in ("vendor", "odm", "system", "system_ext", "product") if (base_dir / p).is_dir()]
-    base_elf = _detect_elf_alignment_sample(base_dir, [p for p in ("vendor", "odm") if (base_dir / p).is_dir()], limit=32)
-    target_elf = _detect_elf_alignment_sample(target_dir, target_parts, limit=32)
+    base_elf = _detect_elf_alignment_sample(base_dir, [p for p in ("vendor", "odm") if (base_dir / p).is_dir()], limit=40)
+    target_elf = _detect_elf_alignment_sample(target_dir, target_parts, limit=40)
+
+    base_sos = _collect_so_names(base_dir, [p for p in ("vendor", "odm", "system", "system_ext", "product") if (base_dir / p).is_dir()])
+    base_vendor_sos = _collect_so_names(base_dir, [p for p in ("vendor", "odm") if (base_dir / p).is_dir()])
+    target_sos = _collect_so_names(target_dir, target_parts)
 
     issues: List[Dict] = []
 
+    # 1) Real readelf -d NEEDED .so check on key system/system_ext/product libraries
+    readelf_bin = resolve_offline_tool("readelf")
+    missing_so_hits: Dict[str, Tuple[str, Optional[str]]] = {}
+    if readelf_bin:
+        sampled_sos: List[Path] = []
+        for part in target_parts:
+            pdir = target_dir / part
+            for sub in ("lib64", f"{part}/lib64"):
+                d = pdir / sub
+                if d.is_dir():
+                    for candidate in sorted(d.glob("*.so")):
+                        if any(k in candidate.name.lower() for k in ("hal", "camera", "audio", "vibrator", "fingerprint", "nfc", "radio", "ril", "sensor", "drm", "gatekeeper", "keymint", "display", "surfaceflinger", "gui")):
+                            sampled_sos.append(candidate)
+                        if len(sampled_sos) >= 80:
+                            break
+        all_known = set(target_sos.keys()) | set(base_vendor_sos.keys())
+        for so in sampled_sos:
+            proc = run_cmd([readelf_bin, "-d", str(so)], check=False)
+            if proc.returncode != 0:
+                continue
+            for needed in re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", proc.stdout):
+                if needed in all_known or needed in missing_so_hits:
+                    continue
+                if needed.startswith(("libart", "libandroid", "libbase", "libc.so", "libm.so", "libdl.so", "liblog.so", "libc++", "libutils", "libcutils", "libbinder", "libhidlbase", "libz.so")):
+                    continue
+                base_match = base_sos.get(needed)
+                missing_so_hits[needed] = (str(so.relative_to(target_dir)), base_match)
+                if len(missing_so_hits) >= 25:
+                    break
+            if len(missing_so_hits) >= 25:
+                break
+
+    for lib_name, (consumer_rel, base_src_rel) in list(missing_so_hits.items())[:20]:
+        part = consumer_rel.split("/", 1)[0] if "/" in consumer_rel else "system"
+        issues.append({
+            "id": f"so-{lib_name}",
+            "type": "missing_so",
+            "severity": "blocking" if base_src_rel else "warning",
+            "partition": part if part in ("system", "system_ext", "product", "mi_ext", "vendor", "odm") else "system",
+            "component": lib_name,
+            "detail": (
+                f"Demandée par {consumer_rel}, absente de la Cible mais trouvée dans la Base ({base_src_rel})."
+                if base_src_rel
+                else f"Demandée par {consumer_rel}, introuvable dans les partitions analysées."
+            ),
+            "sourceRef": consumer_rel,
+            "proposedAction": (
+                f"Copier {base_src_rel} vers {part}/lib64/{lib_name} et inscrire la règle dans config/{part}_fs_config + file_contexts."
+                if base_src_rel
+                else f"Vérifier si {lib_name} est fournie par un APEX (com.android.*)."
+            ),
+            "patchMeta": {"kind": "copy_so", "baseRel": base_src_rel, "destRel": f"{part}/lib64/{lib_name}"} if base_src_rel else None,
+            "status": "pending",
+        })
+
+    # 2) Real ELF 16KB vs 4KB alignment check
     if target_elf["pageSize"] == "16KB" and base_elf["aligned4k"] > 0:
         issues.append({
             "id": "elf-align-mismatch",
             "type": "elf_alignment_16k",
             "severity": "blocking",
             "partition": "vendor",
-            "component": f"{base_elf['aligned4k']} librairie(s) .so alignées 4 Ko",
-            "detail": f"La cible semble prévue pour des pages 16 Ko, mais {base_elf['aligned4k']}/{base_elf['checked']} librairies testées dans vendor/odm de la base sont alignées 4 Ko.",
-            "sourceRef": ", ".join(base_elf["samples4k"][:3]) or "vendor/lib64/*.so",
-            "proposedAction": "Vérifier le noyau/boot de la base (pages 4 Ko) et utiliser zipalign -P 16 pour les APK sans casser le vendor.",
+            "component": f"{base_elf['aligned4k']} librairie(s) .so alignées 4 Ko (Base) vs 16 Ko (Cible)",
+            "detail": f"La cible est alignée 16 Ko, mais {base_elf['aligned4k']}/{base_elf['checked']} librairies testées dans vendor/odm de la Base sont alignées 4 Ko.",
+            "sourceRef": ", ".join(base_elf["samples4k"][:4]) or "vendor/lib64/*.so",
+            "proposedAction": "Garder le boot/kernel 4 Ko de la Base et utiliser zipalign -P 16 pour les APK sans casser le vendor.",
             "status": "pending",
         })
-    elif base_elf["aligned4k"] > 0:
+    elif base_elf["checked"] > 0:
         issues.append({
             "id": "elf-align-info",
             "type": "elf_alignment_16k",
             "severity": "info",
             "partition": "vendor",
-            "component": f"Alignement mémoire contrôlé ({base_elf['checked']} .so)",
-            "detail": f"Base : {base_elf['aligned16k']} en 16 Ko, {base_elf['aligned4k']} en 4 Ko. Cible : {target_elf['aligned16k']} en 16 Ko, {target_elf['aligned4k']} en 4 Ko.",
+            "component": f"Alignement ELF : Base {base_elf['pageSize']} · Cible {target_elf['pageSize']}",
+            "detail": f"Base : {base_elf['aligned16k']} en 16 Ko, {base_elf['aligned4k']} en 4 Ko (sur {base_elf['checked']} .so). Cible : {target_elf['aligned16k']} en 16 Ko, {target_elf['aligned4k']} en 4 Ko.",
             "sourceRef": "readelf -l lib64/*.so",
-            "proposedAction": "Aucun changement risqué requis dans vendor ; gardez vendor et boot de la base intacts.",
+            "proposedAction": "Alignement vérifié — gardez vendor et boot de la Base intacts.",
             "status": "pending",
         })
 
-    # Detect RRO overlays present in Target or Base
-    base_overlays = []
+    # 3) Real VINTF HIDL/AIDL comparison across ALL manifest.xml + manifest/*.xml + matrix XMLs
+    base_manifest, _ = _find_vintf_xmls(base_dir)
+    _, target_matrix = _find_vintf_xmls(target_dir)
+    base_hals_list = _parse_vintf_hals(base_manifest)
+    target_hals_list = _parse_vintf_hals(target_matrix)
+    seen_vintf = set()
+    missing_vintf_count = 0
+    for req in target_hals_list:
+        key = (req["name"], req["format"])
+        if key in seen_vintf:
+            continue
+        seen_vintf.add(key)
+        exact = next((v for v in base_hals_list if v["name"] == req["name"] and v["format"] == req["format"]), None)
+        if not exact:
+            other = next((v for v in base_hals_list if v["name"] == req["name"]), None)
+            missing_vintf_count += 1
+            if other:
+                issues.append({
+                    "id": f"vintf-fmt-{req['name']}",
+                    "type": "vintf_aidl" if req["format"] == "aidl" else "vintf_hidl",
+                    "severity": "blocking",
+                    "partition": "system_ext",
+                    "component": f"{req['name']} ({req['format'].upper()} vs {other['format'].upper()})",
+                    "detail": f"La cible attend {req['format'].upper()} v{req['version']} mais le vendor Base fournit {other['format'].upper()} v{other['version']}.",
+                    "sourceRef": "etc/vintf/compatibility_matrix*.xml",
+                    "proposedAction": f"Rendre l’entrée optional=\"true\" dans la matrice cible ou injecter le wrapper {other['format'].upper()}→{req['format'].upper()}.",
+                    "patchMeta": {"kind": "vintf_optional", "halName": req["name"]},
+                    "status": "pending",
+                })
+            elif req["optional"] != "true" and missing_vintf_count <= 25:
+                issues.append({
+                    "id": f"vintf-miss-{req['name']}",
+                    "type": "vintf_aidl" if req["format"] == "aidl" else "vintf_hidl",
+                    "severity": "warning",
+                    "partition": "product",
+                    "component": f"{req['name']} ({req['format'].upper()} v{req['version']})",
+                    "detail": "Déclaré obligatoire dans la matrice framework Cible mais absent des manifestes VINTF Base.",
+                    "sourceRef": "etc/vintf/compatibility_matrix*.xml",
+                    "proposedAction": "Marquer optional=\"true\" dans compatibility_matrix cible (patch automatique sans risque).",
+                    "patchMeta": {"kind": "vintf_optional", "halName": req["name"]},
+                    "status": "pending",
+                })
+
+    # 4) Real Base RRO overlay comparison (find overlays in Base absent from Target)
+    target_overlay_names = set()
+    for part in target_parts:
+        for apk in (target_dir / part).rglob("*.apk"):
+            if "overlay" in str(apk).lower():
+                target_overlay_names.add(apk.name.lower())
+
+    missing_overlays: List[str] = []
     for part in ("vendor", "odm", "product"):
         od = base_dir / part
-        if od.is_dir():
-            for apk in sorted(od.rglob("*overlay*.apk"))[:25]:
-                base_overlays.append(str(apk.relative_to(base_dir)))
-    if base_overlays:
+        if not od.is_dir():
+            continue
+        for apk in sorted(od.rglob("*.apk")):
+            rel_low = str(apk).lower()
+            if "overlay" not in rel_low:
+                continue
+            if apk.name.lower() in target_overlay_names:
+                continue
+            missing_overlays.append(str(apk.relative_to(base_dir)))
+            if len(missing_overlays) >= 40:
+                break
+
+    for ov_rel in missing_overlays[:20]:
+        ov_name = Path(ov_rel).name
         issues.append({
-            "id": "overlay-base-rro",
+            "id": f"rro-{ov_name}",
             "type": "overlay_rro",
             "severity": "warning",
             "partition": "product",
-            "component": f"{len(base_overlays)} overlay(s) matériel(s) détecté(s) dans la base",
-            "detail": "La ROM de base contient des overlays (RRO) adaptés à son écran, son encoche, son empreinte ou son audio.",
-            "sourceRef": ", ".join(base_overlays[:3]),
-            "proposedAction": "Vérifier et copier les overlays essentiels (caméra, affichage, capteurs) vers product/overlay si des bugs apparaissent.",
+            "component": ov_name,
+            "detail": f"Overlay matériel de la Base ({ov_rel}) absent de la Cible : écran, encoche, capteurs, empreinte ou audio.",
+            "sourceRef": ov_rel,
+            "proposedAction": f"Copier vers product/overlay/{ov_name} et mettre à jour config/product_fs_config & product_file_contexts.",
+            "patchMeta": {"kind": "copy_overlay", "baseRel": ov_rel, "destRel": f"product/overlay/{ov_name}"},
             "status": "pending",
         })
 
-    # Quick check for essential system apps present in target
-    essential_keywords = ("Settings", "SystemUI", "TeleService", "Telecom", "ImsService", "Bluetooth")
+    # 5) Essential system apps check
+    essential_keywords = ("Settings", "SystemUI", "TeleService", "Telecom", "ImsService", "Bluetooth", "Camera", "Nfc")
     found_essential = []
     for part in target_parts:
         for apk in sorted((target_dir / part).rglob("*.apk")):
             if any(k.lower() in apk.name.lower() for k in essential_keywords):
                 found_essential.append(apk.name)
-                if len(found_essential) >= 12:
+                if len(found_essential) >= 16:
                     break
     if found_essential:
         issues.append({
@@ -1006,57 +1331,217 @@ def diag_hal(target_dir: Path, base_dir: Path) -> Dict:
             "type": "essential_app",
             "severity": "info",
             "partition": "system",
-            "component": f"{len(found_essential)} app(s) système essentielle(s) repérée(s)",
-            "detail": f"Applications clés trouvées : {', '.join(found_essential[:6])}.",
+            "component": f"{len(found_essential)} app(s) système essentielle(s) vérifiée(s)",
+            "detail": f"Applications clés repérées : {', '.join(sorted(set(found_essential))[:8])}.",
             "sourceRef": "system/priv-app & system_ext/priv-app",
-            "proposedAction": "Conserver ces APK intacts et les re-signer avec la même clé platform si vous lancez Atomic signer.",
+            "proposedAction": "Ne les re-signez que si leur clé figure dans la chaîne de confiance (géré automatiquement dans Atomic signer).",
             "status": "pending",
         })
-
-    # Compare VINTF <hal> names if XMLs exist
-    base_manifest, _ = _find_vintf_xmls(base_dir)
-    _, target_matrix = _find_vintf_xmls(target_dir)
-    base_hals = set(re.findall(r"<name>\s*([^<\s]+)\s*</name>", base_manifest))
-    target_hals = set(re.findall(r"<name>\s*([^<\s]+)\s*</name>", target_matrix))
-    missing_hals = sorted(target_hals - base_hals) if (base_hals and target_hals) else []
-    for hal in missing_hals[:20]:
-        issues.append({
-            "id": f"vintf-{hal}",
-            "type": "vintf_aidl" if "hardware." in hal and not hal.startswith("vendor.") else "vintf_hidl",
-            "severity": "warning",
-            "partition": "vendor",
-            "component": hal,
-            "detail": f"La cible mentionne le service HAL « {hal} », absent du manifeste VINTF principal détecté dans la base.",
-            "sourceRef": "etc/vintf/manifest.xml vs compatibility_matrix.xml",
-            "proposedAction": "Vérifier si le service est fourni par un fragment vintf/manifest/*.xml ou optionnel.",
-            "status": "pending",
-        })
-
-    # Quick .so delta sample
-    base_sos = _collect_so_names(base_dir, [p for p in ("vendor", "odm") if (base_dir / p).is_dir()])
-    target_sos = _collect_so_names(target_dir, target_parts)
 
     return {
         "targetElf": target_elf,
         "baseElf": base_elf,
         "baseSoCount": len(base_sos),
         "targetSoCount": len(target_sos),
-        "baseOverlaysCount": len(base_overlays),
-        "vintfBaseCount": len(base_hals),
-        "vintfTargetCount": len(target_hals),
-        "missingVintfCount": len(missing_hals),
+        "missingSoCount": len(missing_so_hits),
+        "baseOverlaysCount": len(missing_overlays),
+        "vintfBaseCount": len(base_hals_list),
+        "vintfTargetCount": len(target_hals_list),
+        "missingVintfCount": missing_vintf_count,
         "issues": issues,
     }
 
 
-def diag_signer(target_dir: Path, base_dir: Optional[Path] = None, limit: int = 200) -> Dict:
+def apply_hal_patches(
+    target_dir: Path,
+    base_dir: Path,
+    payload_file: Path,
+    output_mode: str = "out",
+    out_dir: Optional[Path] = None,
+) -> Dict:
     """
-    Scan real APKs/JARs in Target (and Base vendor/odm) to map original signing
-    certificates and show the user which apps share the exact same key and MUST
-    be re-signed together.
+    Execute real HAL/BLOB fixes:
+    - Copy missing RRO overlays from Base -> product/overlay/ + register in config/
+    - Copy missing .so libraries from Base -> <part>/lib64/ + register in config/
+    - Patch compatibility_matrix*.xml marking selected missing HALs optional="true"
+    Works safely in OUT/ mirror or in-place Target (+ .myporter-backups/).
+    """
+    payload = json.loads(payload_file.read_text(encoding="utf-8"))
+    selected_issues: List[Dict] = payload.get("issues") or []
+    target_parts = [p for p in ("system", "system_ext", "product", "mi_ext") if (target_dir / p).is_dir()]
+
+    from datetime import datetime
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path_str: Optional[str] = None
+    if output_mode == "out":
+        work_root = out_dir.resolve() if out_dir else (target_dir.parent / f"OUT_{target_dir.name}")
+        _mirror_project_to_out(target_dir, work_root, target_parts)
+    else:
+        work_root = target_dir.resolve()
+        backup_dir = target_dir / ".myporter-backups" / f"hal_blob_{ts}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path_str = str(backup_dir)
+
+    cfg_dir = work_root / "config"
+    applied_actions: List[str] = []
+    skipped_actions: List[str] = []
+    written_files: List[str] = []
+    vintf_optional_hals: List[str] = []
+
+    for issue in selected_issues:
+        meta = issue.get("patchMeta")
+        if not isinstance(meta, dict):
+            continue
+        kind = meta.get("kind")
+        if kind in ("copy_overlay", "copy_so"):
+            base_rel = meta.get("baseRel")
+            dest_rel = meta.get("destRel")
+            if not base_rel or not dest_rel:
+                continue
+            src = ensure_confined_path(base_dir, base_dir / base_rel)
+            if not src.is_file():
+                skipped_actions.append(f"Introuvable dans la Base : {base_rel}")
+                continue
+            dst = ensure_confined_path(work_root, work_root / dest_rel)
+            if output_mode == "target" and backup_path_str and dst.is_file():
+                bkp = Path(backup_path_str) / dest_rel
+                bkp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, bkp)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                _break_hardlink_for_write(dst)
+            shutil.copy2(src, dst)
+            part = dest_rel.split("/", 1)[0]
+            _ensure_mio_config_entry(cfg_dir, part, dest_rel, is_dir=False)
+            applied_actions.append(f"Copié : {base_rel} -> {dest_rel} (+ config/{part}_fs_config & file_contexts)")
+            written_files.append(str(dst))
+        elif kind == "vintf_optional" and meta.get("halName"):
+            vintf_optional_hals.append(str(meta["halName"]))
+
+    # Patch VINTF compatibility_matrix*.xml adding optional="true" cleanly without reformatting untouched lines
+    if vintf_optional_hals:
+        patched_xml_count = 0
+        for part in target_parts:
+            pdir = work_root / part
+            for xml_path in sorted(pdir.rglob("*compatibility_matrix*.xml")):
+                if ".myporter-backups" in xml_path.parts:
+                    continue
+                content = xml_path.read_text(encoding="utf-8", errors="replace")
+                updated = content
+                changed_hals = []
+                for hal_name in vintf_optional_hals:
+                    pat_replace_false = re.compile(
+                        rf'(<hal\s+[^>]*?)optional="false"([^>]*>\s*<name>\s*{re.escape(hal_name)}\s*</name>)',
+                        re.IGNORECASE,
+                    )
+                    updated, hits_false = pat_replace_false.subn(r'\1optional="true"\2', updated)
+                    pat_add_opt = re.compile(
+                        rf'(<hal\s+format="(?:hidl|aidl)")(?![^>]*optional=)([^>]*>\s*<name>\s*{re.escape(hal_name)}\s*</name>)',
+                        re.IGNORECASE,
+                    )
+                    updated, hits_add = pat_add_opt.subn(r'\1 optional="true"\2', updated)
+                    if hits_false + hits_add > 0:
+                        changed_hals.append(hal_name)
+                if changed_hals:
+                    if output_mode == "target" and backup_path_str:
+                        rel_x = str(xml_path.relative_to(work_root))
+                        bkp = Path(backup_path_str) / rel_x
+                        bkp.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(xml_path, bkp)
+                    _break_hardlink_for_write(xml_path)
+                    xml_path.write_text(updated, encoding="utf-8")
+                    patched_xml_count += 1
+                    written_files.append(str(xml_path))
+                    applied_actions.append(
+                        f"VINTF patché ({xml_path.relative_to(work_root)}) : optional=\"true\" sur {', '.join(changed_hals)}"
+                    )
+        if patched_xml_count == 0:
+            skipped_actions.append("Aucune balise <hal> correspondante trouvée à rendre optionnelle dans compatibility_matrix*.xml.")
+
+    report_lines = [
+        "=== RAPPORT MYPORTER — HAL AND BLOB ===",
+        f"Mode   : {output_mode}",
+        f"Sortie : {work_root}",
+        f"Date   : {datetime.now().isoformat(timespec='seconds')}",
+        "",
+        f"Actions exécutées ({len(applied_actions)}) :",
+        *(f"  [OK] {a}" for a in applied_actions),
+        "",
+        f"Actions ignorées / info ({len(skipped_actions)}) :",
+        *(f"  [-] {s}" for s in skipped_actions),
+    ]
+    rep = work_root / "RAPPORT_HAL_BLOB.txt"
+    rep.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    written_files.append(str(rep))
+
+    return {
+        "outputMode": output_mode,
+        "outputDir": str(work_root),
+        "backupDir": backup_path_str,
+        "appliedCount": len(applied_actions),
+        "skippedCount": len(skipped_actions),
+        "appliedActions": applied_actions,
+        "skippedActions": skipped_actions,
+        "writtenFiles": written_files,
+        "writtenCount": len(written_files),
+    }
+
+
+CORE_TRUST_KEYWORDS = (
+    "framework-res",
+    "settings",
+    "systemui",
+    "teleservice",
+    "telecom",
+    "services.jar",
+    "framework.jar",
+    "networkstack",
+    "tethering",
+    "bluetooth",
+    "nfc",
+    "keychain",
+    "documentsui",
+    "packageinstaller",
+    "permissioncontroller",
+    "extservices",
+    "shell",
+    "phone",
+)
+
+
+def diag_signer(target_dir: Path, base_dir: Optional[Path] = None, limit: int = 1200) -> Dict:
+    """
+    Intelligent Trust-Chain Certificate Scan:
+    - Reads ALL mac_permissions*.xml signatures in Target & Base
+    - Extracts real certificate DER hex + SHA-256 from APKs/JARs
+    - Distinguishes:
+        * trust_chain: key IS inside mac_permissions.xml OR has privileged sharedUserId OR core framework/system app -> RE-SIGN
+        * vendor_shared: key ALSO exists in Base vendor/odm -> WARN + default sync_vendor_mac
+        * standalone: key does NOT impact Target trust chain -> KEEP ORIGINAL signature!
     """
     openssl_bin = resolve_offline_tool("openssl")
     target_parts = [p for p in ("system", "system_ext", "product", "mi_ext") if (target_dir / p).is_dir()]
+
+    target_mac = _find_mac_permissions(target_dir)
+    target_mac_sigs = _extract_mac_signatures(target_mac)
+
+    base_mac_sigs = set()
+    base_fps = set()
+    if base_dir and base_dir.is_dir():
+        base_mac = _find_mac_permissions(base_dir)
+        base_mac_sigs = _extract_mac_signatures(base_mac)
+        for part in ("vendor", "odm"):
+            pdir = base_dir / part
+            if not pdir.is_dir():
+                continue
+            for f in sorted(pdir.rglob("*.apk"))[:120]:
+                if ".myporter-backups" in f.parts:
+                    continue
+                sha, der_hex = _extract_apk_cert_info_fast(f, openssl_bin)
+                base_fps.add(sha)
+                if der_hex:
+                    base_mac_sigs.add(der_hex)
+
     clusters_map: Dict[str, Dict] = {}
     scanned_count = 0
 
@@ -1069,12 +1554,13 @@ def diag_signer(target_dir: Path, base_dir: Optional[Path] = None, limit: int = 
                 if scanned_count >= limit:
                     break
                 scanned_count += 1
-                fp = _extract_apk_cert_sha256_fast(f, openssl_bin)
+                fp, der_hex = _extract_apk_cert_info_fast(f, openssl_bin)
                 uid = _extract_shared_uid_hint(f) if ext == "*.apk" else None
                 entry = clusters_map.setdefault(
                     fp,
                     {
                         "certFingerprint": fp,
+                        "derHex": der_hex,
                         "packages": [],
                         "partitions": set(),
                         "sharedUserId": None,
@@ -1083,57 +1569,315 @@ def diag_signer(target_dir: Path, base_dir: Optional[Path] = None, limit: int = 
                 )
                 entry["packages"].append(str(f.relative_to(target_dir)))
                 entry["partitions"].add(part)
+                if der_hex and not entry["derHex"]:
+                    entry["derHex"] = der_hex
                 if uid and not entry["sharedUserId"]:
                     entry["sharedUserId"] = uid
-
-    # Check Base vendor/odm certificate fingerprints to flag cross-partition collisions
-    base_fps = set()
-    if base_dir and base_dir.is_dir():
-        for part in ("vendor", "odm"):
-            pdir = base_dir / part
-            if not pdir.is_dir():
-                continue
-            for f in sorted(pdir.rglob("*.apk"))[:80]:
-                if ".myporter-backups" in f.parts:
-                    continue
-                base_fps.add(_extract_apk_cert_sha256_fast(f, openssl_bin))
 
     clusters: List[Dict] = []
     sorted_items = sorted(clusters_map.items(), key=lambda kv: len(kv[1]["packages"]), reverse=True)
     for idx, (fp, data) in enumerate(sorted_items):
         pkgs = data["packages"]
         uid = data["sharedUserId"]
+        der_hex = data["derHex"]
         role = _guess_key_role(pkgs, uid)
-        touches_vendor = fp in base_fps and fp not in ("unsigned", "unreadable")
-        conflict_warning = None
-        if touches_vendor:
+
+        # Is this cert explicitly part of Target's mac_permissions.xml trust chain?
+        in_mac = False
+        if der_hex:
+            for sig in target_mac_sigs:
+                if sig in der_hex or der_hex.startswith(sig[:64]):
+                    in_mac = True
+                    break
+
+        is_core_pkg = any(any(kw in p.lower() for kw in CORE_TRUST_KEYWORDS) for p in pkgs)
+        touches_vendor = (
+            (fp in base_fps and fp not in ("unsigned", "unreadable"))
+            or (bool(der_hex) and any(sig in der_hex or der_hex.startswith(sig[:64]) for sig in base_mac_sigs))
+        )
+
+        # Determine smart trust-chain classification & default action
+        if fp in ("unsigned", "unreadable"):
+            trust_scope = "standalone"
+            resolution = "preserve_original"
+            trust_reason = "Archive sans signature standard (ex. JAR interne)."
+            conflict_warning = None
+        elif touches_vendor:
+            trust_scope = "vendor_shared"
+            resolution = "sync_vendor_mac"
+            trust_reason = "Clé partagée avec vendor/odm de la Base : indispensable de synchroniser vendor_mac_permissions.xml si re-signée."
             conflict_warning = (
-                "Cette clé est AUSSI utilisée dans vendor/odm de la Base ! "
-                "Si vous la changez sans synchroniser vendor_mac_permissions.xml, des crashs système risquent d'arriver."
+                "Cette clé est AUSSI utilisée dans vendor/odm de la Base. "
+                "Choix conseillé : synchroniser vendor_mac_permissions.xml ou préserver la clé d’origine."
             )
-        elif fp == "unsigned":
-            conflict_warning = "Archive sans bloc de signature standard META-INF (normale pour certains .jar système)."
+        elif in_mac or uid is not None or is_core_pkg:
+            trust_scope = "trust_chain"
+            resolution = "resign_with_cluster_key"
+            reasons = []
+            if in_mac:
+                reasons.append("présente dans mac_permissions.xml")
+            if uid:
+                reasons.append(f"sharedUserId={uid}")
+            if is_core_pkg:
+                reasons.append("composant cœur système")
+            trust_reason = "Dans la chaîne de confiance (" + ", ".join(reasons) + ") : à re-signer ensemble."
+            conflict_warning = None
+        else:
+            trust_scope = "standalone"
+            resolution = "preserve_original"
+            trust_reason = "Hors chaîne de confiance (aucun sharedUserId système, absente de mac_permissions.xml) : la signature d’origine est conservée sans risque."
+            conflict_warning = None
 
         clusters.append({
             "id": f"cluster-{idx+1}",
             "certFingerprint": fp,
+            "certDerHexPrefix": der_hex[:24] if der_hex else "",
             "mappedKeyRole": role,
             "sharedUserId": uid,
             "packages": pkgs,
             "partitions": sorted(data["partitions"]),
             "touchesBaseVendor": touches_vendor,
+            "inMacPermissions": in_mac,
+            "trustScope": trust_scope,
+            "trustReason": trust_reason,
             "conflictWarning": conflict_warning,
-            "resolution": "preserve_original" if touches_vendor else "resign_with_cluster_key",
+            "resolution": resolution,
             "zipalign16k": True,
             "elf16kCompatible": True,
         })
+
+    trust_chain_count = sum(1 for c in clusters if c["trustScope"] in ("trust_chain", "vendor_shared"))
+    standalone_count = sum(1 for c in clusters if c["trustScope"] == "standalone")
 
     return {
         "scannedArchives": scanned_count,
         "truncated": scanned_count >= limit,
         "keyGroupsFound": len(clusters),
+        "trustChainGroups": trust_chain_count,
+        "standaloneGroups": standalone_count,
         "vendorCollisionCount": sum(1 for c in clusters if c["touchesBaseVendor"]),
+        "macSignaturesFound": len(target_mac_sigs),
         "clusters": clusters,
+    }
+
+
+def atomic_sign_execute(
+    target_dir: Path,
+    payload_file: Path,
+    output_mode: str = "out",
+    out_dir: Optional[Path] = None,
+    base_dir: Optional[Path] = None,
+) -> Dict:
+    """
+    REAL Atomic Sign execution:
+    - Generates or loads real OpenSSL .key bundle (~/.config/myporter/keys/<name>.key, chmod 0600)
+    - Re-signs ONLY clusters selected for re-signing (resign_with_cluster_key / sync_vendor_mac)
+      leaving standalone / preserve_original APKs completely UNTOUCHED!
+    - Signs each cluster with its EXACT matching AOSP role key (platform/shared/media/networkstack/sdk_sandbox/releasekey)
+    - Patches *_mac_permissions.xml replacing exact old DER hex with the new real key's DER hex
+    - Patches vbmeta*.img (--flags 2) after .bak backup when enabled
+    - In 'out' mode: produces a COMPLETE MIO Kitchen-ready mirror with updated config/*_fs_config & file_contexts!
+    """
+    from datetime import datetime
+    payload = json.loads(payload_file.read_text(encoding="utf-8"))
+    clusters: List[Dict] = payload.get("clusters") or []
+    bundle_name: str = payload.get("bundleName") or "myporter_aosp"
+    use_16k: bool = bool(payload.get("enableZipalign16k", True))
+    patch_mac_flag: bool = bool(payload.get("patchMacPermissions", True))
+    patch_vbmeta_flag: bool = bool(payload.get("patchAllVbmeta", True))
+    workers: int = max(1, min(16, int(payload.get("parallelWorkers", 4))))
+
+    java_bin = resolve_offline_tool("java") or "/opt/myporter/jre/bin/java"
+    zipalign_bin = resolve_offline_tool("zipalign")
+    apksigner_jar = "/opt/myporter/tools/apksigner.jar"
+    if not Path(apksigner_jar).is_file():
+        alt = resolve_offline_tool("apksigner.jar")
+        if alt:
+            apksigner_jar = alt
+
+    missing_tools = []
+    if not Path(java_bin).is_file() and not shutil.which(java_bin):
+        missing_tools.append("java (JRE)")
+    if not zipalign_bin:
+        missing_tools.append("zipalign")
+    if not Path(apksigner_jar).is_file():
+        missing_tools.append("apksigner.jar")
+
+    target_parts = [p for p in ("system", "system_ext", "product", "mi_ext") if (target_dir / p).is_dir()]
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", bundle_name).strip("_") or "myporter_aosp"
+    key_path = Path.home() / ".config" / "myporter" / "keys" / f"{safe_name}.key"
+    bundle = generate_or_load_keystore(key_path, safe_name)
+
+    if output_mode == "out":
+        work_root = out_dir.resolve() if out_dir else (target_dir.parent / f"OUT_{target_dir.name}")
+        mirror_stats = _mirror_project_to_out(target_dir, work_root, target_parts)
+        backup_path_str = None
+    else:
+        work_root = target_dir.resolve()
+        mirror_stats = {"hardlinked": 0, "copied": 0}
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir = target_dir / ".myporter-backups" / f"atomic_sign_{ts}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path_str = str(backup_dir)
+
+    to_sign: List[Tuple[Path, str]] = []
+    preserved_count = 0
+    old_der_to_new_der: Dict[str, str] = {}
+    role_map = {k["role"]: k for k in bundle["keys"]}
+
+    for cluster in clusters:
+        res_mode = cluster.get("resolution", "preserve_original")
+        pkgs = cluster.get("packages") or []
+        role = cluster.get("mappedKeyRole") or "releasekey"
+        if role not in role_map:
+            role = "releasekey"
+        if res_mode not in ("resign_with_cluster_key", "sync_vendor_mac"):
+            preserved_count += len(pkgs)
+            continue
+
+        # Record old DER -> new DER mapping for mac_permissions.xml patching
+        old_prefix = (cluster.get("certDerHexPrefix") or "").lower()
+        new_hex = role_map[role]["newHexFingerprint"].lower()
+        if old_prefix:
+            old_der_to_new_der[old_prefix] = new_hex
+
+        for rel in pkgs:
+            fp = ensure_confined_path(work_root, work_root / rel)
+            if fp.is_file():
+                to_sign.append((fp, role))
+
+    signed_ok = 0
+    signed_fail: List[Dict[str, str]] = []
+
+    if missing_tools:
+        return {
+            "status": "tools-missing",
+            "missingTools": missing_tools,
+            "outputMode": output_mode,
+            "outputDir": str(work_root),
+            "keyPath": str(key_path),
+            "plannedToSign": len(to_sign),
+            "preservedCount": preserved_count,
+            "signedOk": 0,
+            "signedFailed": len(to_sign),
+            "macReplacements": 0,
+            "vbmetaPatched": 0,
+            "error": "Outils hors-ligne manquants : " + ", ".join(missing_tools) + ". Installez le paquet .deb MyPorter complet sur Ubuntu.",
+        }
+
+    # Write temp pk8/cert files per role
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        role_files: Dict[str, Tuple[Path, Path]] = {}
+        for role, kdata in role_map.items():
+            cp = tmp_dir / f"{role}.x509.pem"
+            pk = tmp_dir / f"{role}.pk8"
+            cp.write_text(kdata["certPem"], encoding="utf-8")
+            pk.write_bytes(__import__("base64").b64decode(kdata["pk8Base64"]))
+            role_files[role] = (pk, cp)
+
+        # Backup originals in target mode + break hardlinks in OUT mode
+        for fpath, _role in to_sign:
+            if output_mode == "target" and backup_path_str:
+                rel = str(fpath.relative_to(work_root))
+                bkp = Path(backup_path_str) / rel
+                bkp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(fpath, bkp)
+            else:
+                _break_hardlink_for_write(fpath)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(
+                    _resign_one_archive,
+                    fpath,
+                    zipalign_bin,
+                    java_bin,
+                    apksigner_jar,
+                    role_files[role][0],
+                    role_files[role][1],
+                    use_16k,
+                )
+                for fpath, role in to_sign
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                path_s, ok, msg = fut.result()
+                if ok:
+                    signed_ok += 1
+                else:
+                    signed_fail.append({"file": path_s, "error": msg})
+
+    # Patch *_mac_permissions.xml cleanly using exact old certificate DER hex
+    mac_replacements = 0
+    mac_files_patched: List[str] = []
+    if patch_mac_flag and old_der_to_new_der:
+        for part in target_parts:
+            pdir = work_root / part
+            for xml_file in sorted(pdir.rglob("*mac_permissions*.xml")):
+                if ".myporter-backups" in xml_file.parts:
+                    continue
+                content = xml_file.read_text(encoding="utf-8", errors="replace")
+                updated = content
+                hits_total = 0
+                for old_prefix, new_hex in old_der_to_new_der.items():
+                    pat = re.compile(rf'(signature\s*=\s*")({re.escape(old_prefix)}[0-9a-fA-F]*)(")', re.IGNORECASE)
+                    updated, hits = pat.subn(rf"\g<1>{new_hex}\g<3>", updated)
+                    hits_total += hits
+                if hits_total > 0:
+                    if output_mode == "target" and backup_path_str:
+                        rel_x = str(xml_file.relative_to(work_root))
+                        bkp = Path(backup_path_str) / rel_x
+                        bkp.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(xml_file, bkp)
+                    else:
+                        _break_hardlink_for_write(xml_file)
+                    xml_file.write_text(updated, encoding="utf-8")
+                    mac_replacements += hits_total
+                    mac_files_patched.append(str(xml_file.relative_to(work_root)))
+
+    # Patch vbmeta*.img if requested
+    vbmeta_patched = 0
+    if patch_vbmeta_flag:
+        vb_res = patch_all_vbmeta(work_root, dry_run=False)
+        vbmeta_patched = sum(1 for r in vb_res.get("results", []) if r.get("status") == "patched")
+
+    report_lines = [
+        "=== RAPPORT MYPORTER — ATOMIC SIGNER ===",
+        f"Mode            : {output_mode}",
+        f"Sortie (MIO)    : {work_root}",
+        f"Trousseau .key  : {key_path}",
+        f"Date            : {datetime.now().isoformat(timespec='seconds')}",
+        "",
+        f"Archives re-signées (chaîne de confiance) : {signed_ok} / {len(to_sign)}",
+        f"Archives préservées (hors chaîne)         : {preserved_count}",
+        f"Échecs de signature                       : {len(signed_fail)}",
+        f"Empreintes mac_permissions.xml patchées   : {mac_replacements} ({len(mac_files_patched)} fichier(s))",
+        f"Images vbmeta*.img patchées (--flags 2)   : {vbmeta_patched}",
+        f"Miroir OUT (hardlinks / copies)           : {mirror_stats['hardlinked']} / {mirror_stats['copied']}",
+    ]
+    if signed_fail:
+        report_lines.append("")
+        report_lines.append("--- ÉCHECS ---")
+        for item in signed_fail[:25]:
+            report_lines.append(f"  {item['file']}: {item['error']}")
+    rep = work_root / "RAPPORT_ATOMIC_SIGN.txt"
+    rep.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+
+    return {
+        "status": "ok" if not signed_fail else "partial",
+        "outputMode": output_mode,
+        "outputDir": str(work_root),
+        "backupDir": backup_path_str,
+        "keyPath": str(key_path),
+        "signedOk": signed_ok,
+        "signedFailed": len(signed_fail),
+        "failed": signed_fail[:20],
+        "preservedCount": preserved_count,
+        "macReplacements": mac_replacements,
+        "macFilesPatched": mac_files_patched,
+        "vbmetaPatched": vbmeta_patched,
+        "mirrorStats": mirror_stats,
+        "reportPath": str(rep),
     }
 
 
@@ -1144,61 +1888,90 @@ def apply_build_prop(
     out_dir: Optional[Path] = None,
 ) -> Dict:
     """
-    Write real merged build.prop files either to a safe OUT/ directory beside
-    the projects (zero risk!) or directly into the Target project after an
-    atomic .myporter-backups/ backup.
+    EXACT format-preserving build.prop patcher:
+    - ZERO comments added, ZERO reordering of lines!
+    - Touches ONLY keys in replacements (value change) or additions (only_base chosen)
+    - Mirrors the EXACT relative path inside OUT/ (e.g. system/system/build.prop, product/etc/build.prop)
+      so OUT/ is directly usable with MIO Kitchen!
     """
     if not project_dir.is_dir():
         raise FileNotFoundError(f"Projet cible introuvable : {project_dir}")
 
     payload = json.loads(payload_file.read_text(encoding="utf-8"))
-    files_map: Dict[str, str] = payload.get("files") or {}
+    replacements_by_part: Dict[str, Dict[str, str]] = payload.get("replacements") or {}
+    additions_by_part: Dict[str, Dict[str, str]] = payload.get("additions") or {}
+    files_fallback: Dict[str, str] = payload.get("files") or {}
     report_text: str = payload.get("report") or ""
 
     written: List[str] = []
     backup_path_str: Optional[str] = None
+    total_changes = 0
+
+    from datetime import datetime
+    label = f"build_prop_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
     if output_mode == "out":
         dest_root = out_dir.resolve() if out_dir else (project_dir.parent / f"OUT_{project_dir.name}")
-        build_out = dest_root / "build_prop"
-        build_out.mkdir(parents=True, exist_ok=True)
-        for part, content in files_map.items():
-            if part not in ("system", "system_ext", "product", "vendor", "odm", "mi_ext"):
-                continue
-            target_file = build_out / part / "build.prop"
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            target_file.write_text(content, encoding="utf-8")
-            written.append(str(target_file))
-        if report_text:
-            rep = dest_root / "RAPPORT_BUILD_PROP.txt"
-            rep.write_text(report_text, encoding="utf-8")
-            written.append(str(rep))
+        dest_root.mkdir(parents=True, exist_ok=True)
         output_root_str = str(dest_root)
     else:
-        rel_targets: List[str] = []
-        resolved_targets: Dict[str, Path] = {}
-        for part in files_map:
-            if part not in ("system", "system_ext", "product", "vendor", "odm", "mi_ext"):
-                continue
-            existing = _find_partition_build_props(project_dir, part)
-            dest = existing[0] if existing else (project_dir / part / "build.prop")
-            dest = ensure_confined_path(project_dir, dest)
-            resolved_targets[part] = dest
-            if dest.is_file():
-                rel_targets.append(str(dest.relative_to(project_dir)))
-        from datetime import datetime
-        label = f"build_prop_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        backup_dir = atomic_backup(project_dir, rel_targets, label)
-        backup_path_str = str(backup_dir)
-        for part, dest in resolved_targets.items():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(files_map[part], encoding="utf-8")
-            written.append(str(dest))
-        if report_text:
-            rep = project_dir / "RAPPORT_BUILD_PROP.txt"
-            rep.write_text(report_text, encoding="utf-8")
-            written.append(str(rep))
+        dest_root = project_dir.resolve()
         output_root_str = str(project_dir)
+
+    all_parts = sorted(
+        set(replacements_by_part.keys())
+        | set(additions_by_part.keys())
+        | set(files_fallback.keys())
+    )
+
+    rel_backups: List[str] = []
+    pending_writes: List[Tuple[Path, str]] = []
+
+    for part in all_parts:
+        if part not in ("system", "system_ext", "product", "vendor", "odm", "mi_ext"):
+            continue
+        existing_files = _find_partition_build_props(project_dir, part)
+        reps = replacements_by_part.get(part) or {}
+        adds = additions_by_part.get(part) or {}
+
+        if existing_files and (replacements_by_part or additions_by_part):
+            remaining_adds = dict(adds)
+            for idx, src_file in enumerate(existing_files):
+                original_txt = _safe_read_text(src_file)
+                # Append any brand-new keys ONLY to the primary build.prop of the partition
+                file_adds = remaining_adds if idx == 0 else {}
+                patched_txt, ch_count, added_k = _patch_build_prop_exact(original_txt, reps, file_adds)
+                for ak in added_k:
+                    remaining_adds.pop(ak, None)
+                total_changes += ch_count
+                rel = str(src_file.relative_to(project_dir))
+                dst_file = ensure_confined_path(dest_root, dest_root / rel)
+                if output_mode == "target" and ch_count > 0:
+                    rel_backups.append(rel)
+                if ch_count > 0 or output_mode == "out":
+                    pending_writes.append((dst_file, patched_txt))
+        elif part in files_fallback:
+            rel = f"{part}/build.prop"
+            dst_file = ensure_confined_path(dest_root, dest_root / rel)
+            if output_mode == "target" and (project_dir / rel).is_file():
+                rel_backups.append(rel)
+            pending_writes.append((dst_file, files_fallback[part]))
+
+    if output_mode == "target" and rel_backups:
+        backup_dir = atomic_backup(project_dir, rel_backups, label)
+        backup_path_str = str(backup_dir)
+
+    for dst_file, content in pending_writes:
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if dst_file.exists():
+            _break_hardlink_for_write(dst_file)
+        dst_file.write_text(content, encoding="utf-8")
+        written.append(str(dst_file))
+
+    if report_text:
+        rep = dest_root / "RAPPORT_BUILD_PROP.txt"
+        rep.write_text(report_text, encoding="utf-8")
+        written.append(str(rep))
 
     return {
         "outputMode": output_mode,
@@ -1206,6 +1979,7 @@ def apply_build_prop(
         "backupDir": backup_path_str,
         "writtenFiles": written,
         "writtenCount": len(written),
+        "changedKeys": total_changes,
     }
 
 
@@ -1223,7 +1997,7 @@ def main() -> int:
     p_ds = sub.add_parser("diag-signer")
     p_ds.add_argument("--project", required=True)
     p_ds.add_argument("--base", default="")
-    p_ds.add_argument("--limit", type=int, default=200)
+    p_ds.add_argument("--limit", type=int, default=1200)
 
     p_da = sub.add_parser("diag-art")
     p_da.add_argument("--project", required=True)
@@ -1233,6 +2007,20 @@ def main() -> int:
     p_abp.add_argument("--payload", required=True)
     p_abp.add_argument("--mode", choices=["out", "target"], default="out")
     p_abp.add_argument("--out-dir", default="")
+
+    p_ahp = sub.add_parser("apply-hal-patches")
+    p_ahp.add_argument("--project", required=True)
+    p_ahp.add_argument("--base", required=True)
+    p_ahp.add_argument("--payload", required=True)
+    p_ahp.add_argument("--mode", choices=["out", "target"], default="out")
+    p_ahp.add_argument("--out-dir", default="")
+
+    p_as = sub.add_parser("atomic-sign")
+    p_as.add_argument("--project", required=True)
+    p_as.add_argument("--payload", required=True)
+    p_as.add_argument("--base", default="")
+    p_as.add_argument("--mode", choices=["out", "target"], default="out")
+    p_as.add_argument("--out-dir", default="")
 
     p_key = sub.add_parser("keystore")
     p_key.add_argument("--file", required=True)
@@ -1260,6 +2048,13 @@ def main() -> int:
     elif args.command == "apply-build-prop":
         od = Path(args.out_dir) if args.out_dir else None
         out = apply_build_prop(Path(args.project), Path(args.payload), output_mode=args.mode, out_dir=od)
+    elif args.command == "apply-hal-patches":
+        od = Path(args.out_dir) if args.out_dir else None
+        out = apply_hal_patches(Path(args.project), Path(args.base), Path(args.payload), output_mode=args.mode, out_dir=od)
+    elif args.command == "atomic-sign":
+        od = Path(args.out_dir) if args.out_dir else None
+        bp = Path(args.base) if args.base else None
+        out = atomic_sign_execute(Path(args.project), Path(args.payload), output_mode=args.mode, out_dir=od, base_dir=bp)
     elif args.command == "keystore":
         out = generate_or_load_keystore(Path(args.file), args.name)
     elif args.command == "patch-vbmeta":

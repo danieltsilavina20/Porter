@@ -67,6 +67,8 @@ ALLOWED_HELPER_ACTIONS = frozenset({
     "diag-signer",
     "diag-art",
     "apply-build-prop",
+    "apply-hal-patches",
+    "atomic-sign",
     "patch-vbmeta",
     "art-regenerator",
 })
@@ -186,11 +188,28 @@ BRIDGE_SCRIPT = r"""
         extraArgs: Array.isArray(extraArgs) ? extraArgs : [],
       });
     },
-    applyBuildProp: function(projectPath, files, report, mode, outDir) {
+    applyBuildProp: function(projectPath, payload, mode, outDir) {
       return call('applyBuildProp', {
         projectPath: projectPath,
-        files: files || {},
-        report: typeof report === 'string' ? report : '',
+        payload: payload || {},
+        mode: mode === 'target' ? 'target' : 'out',
+        outDir: typeof outDir === 'string' ? outDir : '',
+      });
+    },
+    applyHalPatches: function(projectPath, basePath, issues, mode, outDir) {
+      return call('applyHalPatches', {
+        projectPath: projectPath,
+        basePath: basePath,
+        issues: Array.isArray(issues) ? issues : [],
+        mode: mode === 'target' ? 'target' : 'out',
+        outDir: typeof outDir === 'string' ? outDir : '',
+      });
+    },
+    runAtomicSign: function(projectPath, basePath, payload, mode, outDir) {
+      return call('runAtomicSign', {
+        projectPath: projectPath,
+        basePath: typeof basePath === 'string' ? basePath : '',
+        payload: payload || {},
         mode: mode === 'target' ? 'target' : 'out',
         outDir: typeof outDir === 'string' ? outDir : '',
       });
@@ -430,6 +449,10 @@ class MyPorterWindow(Gtk.Window):
             self._handle_run_engine(call_id, payload, force_pkexec=False)
         elif method == "applyBuildProp":
             self._handle_apply_build_prop(call_id, payload)
+        elif method == "applyHalPatches":
+            self._handle_apply_hal_patches(call_id, payload)
+        elif method == "runAtomicSign":
+            self._handle_atomic_sign(call_id, payload)
         elif method == "openPath":
             self._handle_open_path(call_id, payload)
         else:
@@ -470,35 +493,40 @@ class MyPorterWindow(Gtk.Window):
         dialog.destroy()
         self._resolve_js(call_id, True, selected)
 
-    def _handle_apply_build_prop(self, call_id: int, payload: dict) -> None:
-        project_path = payload.get("projectPath")
-        files_map = payload.get("files") or {}
-        report = payload.get("report") or ""
-        mode = "target" if payload.get("mode") == "target" else "out"
-        out_dir = payload.get("outDir") or ""
-
-        if not isinstance(project_path, str) or not os.path.isabs(project_path):
-            self._resolve_js(call_id, False, "Chemin absolu du projet cible requis.")
-            return
-
+    def _run_payload_action(
+        self,
+        call_id: int,
+        action: str,
+        project_path: str,
+        json_body: dict,
+        mode: str = "out",
+        out_dir: str = "",
+        base_path: str = "",
+        timeout: int = 1800,
+    ) -> None:
         def worker() -> None:
             tmp_path = None
             try:
                 with tempfile.NamedTemporaryFile(
                     mode="w", suffix=".json", encoding="utf-8", delete=False
                 ) as tf:
-                    json.dump({"files": files_map, "report": report}, tf, ensure_ascii=False)
+                    json.dump(json_body, tf, ensure_ascii=False)
                     tmp_path = tf.name
-                os.chmod(tmp_path, 0o644)
+                os.chmod(tmp_path, 0o600)
                 extra = ["--payload", tmp_path, "--mode", mode]
+                if base_path and os.path.isabs(base_path):
+                    extra.extend(["--base", base_path])
                 if out_dir and os.path.isabs(out_dir):
                     extra.extend(["--out-dir", out_dir])
 
-                direct_cmd = [sys.executable, ENGINE_PATH, "apply-build-prop", "--project", project_path, *extra]
-                proc = subprocess.run(direct_cmd, capture_output=True, text=True, timeout=180, check=False)
-                if proc.returncode != 0 and ("PermissionError" in (proc.stderr or "") or "Permission denied" in (proc.stderr or "")):
-                    pk_cmd = ["pkexec", HELPER_PATH, "apply-build-prop", "--project", project_path, *extra]
-                    proc = subprocess.run(pk_cmd, capture_output=True, text=True, timeout=180, check=False)
+                direct_cmd = [sys.executable, ENGINE_PATH, action, "--project", project_path, *extra]
+                proc = subprocess.run(direct_cmd, capture_output=True, text=True, timeout=timeout, check=False)
+                if proc.returncode != 0 and (
+                    "PermissionError" in (proc.stderr or "") or "Permission denied" in (proc.stderr or "")
+                ):
+                    os.chmod(tmp_path, 0o644)
+                    pk_cmd = ["pkexec", HELPER_PATH, action, "--project", project_path, *extra]
+                    proc = subprocess.run(pk_cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
                 if proc.returncode != 0:
                     err_msg = (proc.stderr or "").strip() or f"Code de sortie {proc.returncode}"
@@ -520,6 +548,62 @@ class MyPorterWindow(Gtk.Window):
                         pass
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_apply_build_prop(self, call_id: int, payload: dict) -> None:
+        project_path = payload.get("projectPath")
+        if not isinstance(project_path, str) or not os.path.isabs(project_path):
+            self._resolve_js(call_id, False, "Chemin absolu du projet cible requis.")
+            return
+        body = payload.get("payload")
+        if not isinstance(body, dict):
+            body = {"files": payload.get("files") or {}, "report": payload.get("report") or ""}
+        mode = "target" if payload.get("mode") == "target" else "out"
+        out_dir = payload.get("outDir") or ""
+        self._run_payload_action(
+            call_id, "apply-build-prop", project_path, body, mode=mode, out_dir=out_dir, timeout=180
+        )
+
+    def _handle_apply_hal_patches(self, call_id: int, payload: dict) -> None:
+        project_path = payload.get("projectPath")
+        base_path = payload.get("basePath")
+        if not isinstance(project_path, str) or not os.path.isabs(project_path):
+            self._resolve_js(call_id, False, "Chemin absolu du projet cible requis.")
+            return
+        if not isinstance(base_path, str) or not os.path.isabs(base_path):
+            self._resolve_js(call_id, False, "Chemin absolu du projet de base requis.")
+            return
+        mode = "target" if payload.get("mode") == "target" else "out"
+        out_dir = payload.get("outDir") or ""
+        self._run_payload_action(
+            call_id,
+            "apply-hal-patches",
+            project_path,
+            {"issues": payload.get("issues") or []},
+            mode=mode,
+            out_dir=out_dir,
+            base_path=base_path,
+            timeout=600,
+        )
+
+    def _handle_atomic_sign(self, call_id: int, payload: dict) -> None:
+        project_path = payload.get("projectPath")
+        if not isinstance(project_path, str) or not os.path.isabs(project_path):
+            self._resolve_js(call_id, False, "Chemin absolu du projet cible requis.")
+            return
+        mode = "target" if payload.get("mode") == "target" else "out"
+        out_dir = payload.get("outDir") or ""
+        base_path = payload.get("basePath") or ""
+        body = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+        self._run_payload_action(
+            call_id,
+            "atomic-sign",
+            project_path,
+            body,
+            mode=mode,
+            out_dir=out_dir,
+            base_path=base_path,
+            timeout=1800,
+        )
 
     def _handle_run_engine(self, call_id: int, payload: dict, force_pkexec: bool = False) -> None:
         action = payload.get("action")

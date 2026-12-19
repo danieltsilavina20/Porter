@@ -8,6 +8,7 @@ import {
   BackupSnapshot,
   BuildPropConfig,
   HalConfig,
+  HalDiagnosticsSummary,
   HalIssue,
   HalResolutionStatus,
   KeystoreBundle,
@@ -17,10 +18,10 @@ import {
   PartitionName,
   PipelineStepState,
   PipelineTaskId,
-  PropDecision,
   PropDiffItem,
   RomProject,
   SignerConfig,
+  SignerDiagnosticsSummary,
   SigningCluster,
   VbmetaTarget,
 } from './types/myporter';
@@ -35,6 +36,7 @@ import {
 } from './data/demoProjects';
 import {
   applyAutoRecommendations,
+  buildBuildPropPatchPayload,
   buildPropDiagnosticReport,
   detectSdkRegression,
   diffBuildProps,
@@ -52,7 +54,7 @@ import { HomeView } from './components/HomeView';
 import { AllInOneView } from './components/AllInOneView';
 import { BuildProperView } from './components/BuildProperView';
 import { HalBlobView } from './components/HalBlobView';
-import { AtomicSignerView } from './components/AtomicSignerView';
+import { AtomicSignerView, SignerApplyResult } from './components/AtomicSignerView';
 import { ArtRegeneratorView } from './components/ArtRegeneratorView';
 
 const STORAGE_KEY = 'myporter_workspace_v1';
@@ -110,6 +112,7 @@ const DEFAULT_BUILD_PROP_CONFIG: BuildPropConfig = {
   targetPartitions: ['system', 'system_ext', 'product', 'mi_ext'],
   protectSystemApi: true,
   preserveTargetFingerprint: true,
+  preferBaseDeviceIdentity: true,
   syncDisplayDensity: true,
   syncHardwareProps: true,
   appliedCount: 0,
@@ -206,9 +209,15 @@ export default function App() {
 
   const [outputMode, setOutputMode] = useState<OutputMode>('out');
   const [lastBuildApplyResult, setLastBuildApplyResult] = useState<ApplyOutputResult | null>(null);
+  const [lastHalApplyResult, setLastHalApplyResult] = useState<ApplyOutputResult | null>(null);
+  const [halDiagSummary, setHalDiagSummary] = useState<HalDiagnosticsSummary | null>(null);
+  const [lastSignerApplyResult, setLastSignerApplyResult] = useState<SignerApplyResult | null>(null);
+  const [signerDiagSummary, setSignerDiagSummary] = useState<SignerDiagnosticsSummary | null>(null);
   const [isDiagBuildProp, setIsDiagBuildProp] = useState(false);
   const [isDiagHal, setIsDiagHal] = useState(false);
+  const [isApplyingHal, setIsApplyingHal] = useState(false);
   const [isDiagSigner, setIsDiagSigner] = useState(false);
+  const [isSigning, setIsSigning] = useState(false);
   const [isDiagArt, setIsDiagArt] = useState(false);
 
   const [pipelineSteps, setPipelineSteps] = useState<PipelineStepState[]>(DEFAULT_PIPELINE);
@@ -395,8 +404,13 @@ export default function App() {
     const partitionsWithItems = Array.from(new Set(propItems.map((i) => i.partition))) as PartitionName[];
     const filesMap: Record<string, string> = {};
     for (const part of partitionsWithItems) {
-      filesMap[part] = serializeMergedBuildProp(propItems, part);
+      filesMap[part] = serializeMergedBuildProp(
+        propItems,
+        part,
+        targetProject.rawBuildProps[part]
+      );
     }
+    const { replacements, additions } = buildBuildPropPatchPayload(propItems);
     const report = buildPropDiagnosticReport(propItems, targetProject.name, baseProject.name);
 
     const parentDir = targetProject.path.replace(/\/[^/]+\/?$/, '');
@@ -406,8 +420,7 @@ export default function App() {
       try {
         const res = await window.myporterDesktop.applyBuildProp(
           targetProject.path,
-          filesMap,
-          report,
+          { replacements, additions, files: filesMap, report },
           outputMode,
           outputMode === 'out' ? defaultOutDir : undefined
         );
@@ -417,17 +430,18 @@ export default function App() {
           backupDir?: string | null;
           writtenFiles: string[];
           writtenCount: number;
+          changedKeys?: number;
         };
         setLastBuildApplyResult({ ...parsed, appliedAt: new Date().toISOString() });
         setBuildPropConfig((prev) => ({
           ...prev,
           appliedAt: new Date().toISOString(),
-          appliedCount: count,
+          appliedCount: parsed.changedKeys ?? count,
         }));
         addLog(
           'ok',
           'Build proper',
-          `${parsed.writtenCount} fichier(s) écrit(s) dans ${parsed.outputDir}.`
+          `${parsed.changedKeys ?? count} clé(s) modifiée(s) (format original 100 % préservé) · ${parsed.writtenCount} fichier(s) écrit(s) dans ${parsed.outputDir}.`
         );
         return;
       } catch (err) {
@@ -468,14 +482,31 @@ export default function App() {
           issues?: HalIssue[];
           baseSoCount?: number;
           targetSoCount?: number;
+          missingSoCount?: number;
           baseOverlaysCount?: number;
+          vintfBaseCount?: number;
+          vintfTargetCount?: number;
+          missingVintfCount?: number;
+          baseElf?: { checked?: number };
+          targetElf?: { checked?: number };
         };
         setHalIssues(parsed.issues ?? []);
+        setHalDiagSummary({
+          baseSoCount: parsed.baseSoCount ?? 0,
+          targetSoCount: parsed.targetSoCount ?? 0,
+          missingSoCount: parsed.missingSoCount ?? 0,
+          baseOverlaysCount: parsed.baseOverlaysCount ?? 0,
+          vintfBaseCount: parsed.vintfBaseCount ?? 0,
+          vintfTargetCount: parsed.vintfTargetCount ?? 0,
+          missingVintfCount: parsed.missingVintfCount ?? 0,
+          elfCheckedBase: parsed.baseElf?.checked ?? 0,
+          elfCheckedTarget: parsed.targetElf?.checked ?? 0,
+        });
         setHalConfig((prev) => ({ ...prev, lastScannedAt: new Date().toISOString() }));
         addLog(
           'ok',
           'HAL and BLOB',
-          `Diagnostic réel terminé : ${(parsed.issues ?? []).length} constat(s) · ${parsed.baseSoCount ?? 0} .so base · ${parsed.baseOverlaysCount ?? 0} overlay(s).`
+          `Diagnostic réel terminé : ${(parsed.issues ?? []).length} constat(s) · ${parsed.missingSoCount ?? 0} .so manquante(s) · ${parsed.baseOverlaysCount ?? 0} overlay(s) Base absents · ${parsed.missingVintfCount ?? 0} écart(s) VINTF.`
         );
       } else {
         recomputeAnalysis(targetProject, baseProject);
@@ -489,6 +520,73 @@ export default function App() {
     }
   };
 
+  const handleApplyHalPatches = async () => {
+    if (!targetProject || !baseProject) return;
+    const toPatch = halIssues.filter((i) => i.status === 'pending');
+    if (toPatch.length === 0) {
+      addLog('info', 'HAL and BLOB', 'Aucun patch en attente à appliquer.');
+      return;
+    }
+    setIsApplyingHal(true);
+    const parentDir = targetProject.path.replace(/\/[^/]+\/?$/, '');
+    const defaultOutDir = `${parentDir}/OUT_${targetProject.name}_sur_${baseProject.name}`;
+    try {
+      if (
+        window.myporterDesktop?.applyHalPatches &&
+        targetProject.sourceType === 'mio-kitchen' &&
+        baseProject.sourceType === 'mio-kitchen'
+      ) {
+        const res = await window.myporterDesktop.applyHalPatches(
+          targetProject.path,
+          baseProject.path,
+          toPatch,
+          outputMode,
+          outputMode === 'out' ? defaultOutDir : undefined
+        );
+        const parsed = JSON.parse(res.stdout) as {
+          outputMode: OutputMode;
+          outputDir: string;
+          backupDir?: string | null;
+          appliedCount?: number;
+          writtenFiles?: string[];
+          writtenCount?: number;
+        };
+        setLastHalApplyResult({
+          outputMode: parsed.outputMode,
+          outputDir: parsed.outputDir,
+          backupDir: parsed.backupDir,
+          writtenFiles: parsed.writtenFiles ?? [],
+          writtenCount: parsed.writtenCount ?? 0,
+          appliedAt: new Date().toISOString(),
+        });
+        setHalIssues((prev) =>
+          prev.map((i) => (i.status === 'pending' ? { ...i, status: 'patched' } : i))
+        );
+        addLog(
+          'ok',
+          'HAL and BLOB',
+          `${parsed.appliedCount ?? 0} patch(s) réel(s) appliqué(s) dans ${parsed.outputDir} (config/ mis à jour).`
+        );
+        return;
+      }
+      setHalIssues((prev) =>
+        prev.map((i) => (i.status === 'pending' ? { ...i, status: 'patched' } : i))
+      );
+      setLastHalApplyResult({
+        outputMode: 'out',
+        outputDir: 'Aperçu navigateur (aucun fichier écrit hors bureau Ubuntu)',
+        writtenFiles: [],
+        writtenCount: toPatch.length,
+        appliedAt: new Date().toISOString(),
+      });
+      addLog('ok', 'HAL and BLOB', `${toPatch.length} patch(s) marqués prêts.`);
+    } catch (err) {
+      addLog('error', 'HAL and BLOB', `Échec application patchs HAL : ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsApplyingHal(false);
+    }
+  };
+
   const handleDiagnoseSigner = async () => {
     if (!targetProject) return;
     setIsDiagSigner(true);
@@ -499,15 +597,28 @@ export default function App() {
         const res = await runner('diag-signer', targetProject.path, args);
         const parsed = JSON.parse(res.stdout) as {
           scannedArchives?: number;
+          truncated?: boolean;
           keyGroupsFound?: number;
+          trustChainGroups?: number;
+          standaloneGroups?: number;
           vendorCollisionCount?: number;
+          macSignaturesFound?: number;
           clusters?: SigningCluster[];
         };
         setClusters(parsed.clusters ?? []);
+        setSignerDiagSummary({
+          scannedArchives: parsed.scannedArchives ?? 0,
+          truncated: parsed.truncated,
+          keyGroupsFound: parsed.keyGroupsFound ?? 0,
+          trustChainGroups: parsed.trustChainGroups ?? 0,
+          standaloneGroups: parsed.standaloneGroups ?? 0,
+          vendorCollisionCount: parsed.vendorCollisionCount ?? 0,
+          macSignaturesFound: parsed.macSignaturesFound ?? 0,
+        });
         addLog(
           'ok',
           'Atomic signer',
-          `Diagnostic des clés terminé : ${parsed.scannedArchives ?? 0} APK/JAR analysés, ${parsed.keyGroupsFound ?? 0} clé(s) détectée(s), ${parsed.vendorCollisionCount ?? 0} conflit(s) vendor.`
+          `Diagnostic chaîne de confiance : ${parsed.scannedArchives ?? 0} APK/JAR analysés · ${parsed.trustChainGroups ?? 0} groupe(s) à re-signer · ${parsed.standaloneGroups ?? 0} hors chaîne (préservés) · ${parsed.macSignaturesFound ?? 0} signature(s) mac_permissions.`
         );
       } else {
         addLog(
@@ -520,6 +631,63 @@ export default function App() {
       addLog('error', 'Atomic signer', `Échec diagnostic des clés : ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsDiagSigner(false);
+    }
+  };
+
+  const handleRunAtomicSign = async () => {
+    if (!targetProject || !keystore) return;
+    setIsSigning(true);
+    const parentDir = targetProject.path.replace(/\/[^/]+\/?$/, '');
+    const defaultOutDir = `${parentDir}/OUT_${targetProject.name}_sur_${baseProject?.name ?? 'BASE'}`;
+    try {
+      if (window.myporterDesktop?.runAtomicSign && targetProject.sourceType === 'mio-kitchen') {
+        const res = await window.myporterDesktop.runAtomicSign(
+          targetProject.path,
+          baseProject?.sourceType === 'mio-kitchen' ? baseProject.path : '',
+          {
+            clusters,
+            bundleName: keystore.bundleName,
+            enableZipalign16k: signerConfig.enableZipalign16k,
+            patchMacPermissions: signerConfig.patchMacPermissions,
+            patchAllVbmeta: signerConfig.patchAllVbmeta,
+            parallelWorkers: signerConfig.parallelWorkers,
+          },
+          outputMode,
+          outputMode === 'out' ? defaultOutDir : undefined
+        );
+        const parsed = JSON.parse(res.stdout) as SignerApplyResult;
+        setLastSignerApplyResult(parsed);
+        if (parsed.status === 'tools-missing') {
+          addLog('error', 'Atomic signer', parsed.error || 'Outils de signature hors-ligne manquants.');
+          return;
+        }
+        setVbmetaTargets((prev) =>
+          parsed.vbmetaPatched > 0 ? prev.map((v) => ({ ...v, status: 'patched' })) : prev
+        );
+        setSignerConfig((prev) => ({ ...prev, lastSignedAt: new Date().toISOString() }));
+        addLog(
+          parsed.signedFailed === 0 ? 'ok' : 'warn',
+          'Atomic signer',
+          `${parsed.signedOk} archive(s) re-signée(s), ${parsed.preservedCount} préservée(s) (hors chaîne), ${parsed.macReplacements} empreinte(s) mac_permissions.xml patchée(s) -> ${parsed.outputDir}.`
+        );
+        return;
+      }
+      // Browser preview fallback (honest!)
+      setLastSignerApplyResult({
+        status: 'preview',
+        outputMode: 'out',
+        outputDir: 'Aperçu navigateur (lancez MyPorter Ubuntu pour re-signer réellement vos APK/JAR)',
+        signedOk: 0,
+        signedFailed: 0,
+        preservedCount: clusters.filter((c) => c.resolution === 'preserve_original').reduce((s, c) => s + c.packages.length, 0),
+        macReplacements: 0,
+        vbmetaPatched: 0,
+      });
+      addLog('info', 'Atomic signer', 'Aperçu navigateur : la signature réelle APK/JAR/APEX/VBMeta s’exécute dans l’app Ubuntu.');
+    } catch (err) {
+      addLog('error', 'Atomic signer', `Échec Atomic Sign : ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsSigning(false);
     }
   };
 
@@ -814,23 +982,22 @@ export default function App() {
               issues={halIssues}
               config={halConfig}
               hasProjects={hasProjects}
+              outputMode={outputMode}
+              onChangeOutputMode={setOutputMode}
+              diagSummary={halDiagSummary}
+              lastApplyResult={lastHalApplyResult}
+              onOpenFolder={window.myporterDesktop?.openPath ? handleOpenFolder : undefined}
               onUpdateConfig={(patch) => setHalConfig((prev) => ({ ...prev, ...patch }))}
               onScan={() => void handleDiagnoseHal()}
               isDiagnosing={isDiagHal}
+              isApplying={isApplyingHal}
               onUpdateIssueStatus={(id, status: HalResolutionStatus) => {
                 setHalIssues((prev) =>
                   prev.map((issue) => (issue.id === id ? { ...issue, status } : issue))
                 );
                 addLog('info', 'HAL and BLOB', `Anomalie ${id} → ${status}.`);
               }}
-              onPatchAllSafe={() => {
-                setHalIssues((prev) =>
-                  prev.map((issue) =>
-                    issue.status === 'pending' ? { ...issue, status: 'patched' } : issue
-                  )
-                );
-                addLog('ok', 'HAL and BLOB', 'Tous les patchs HAL/VINTF/RRO ont été appliqués.');
-              }}
+              onPatchAllSafe={() => void handleApplyHalPatches()}
               onGoHome={() => setActiveModule('accueil')}
             />
           )}
@@ -843,8 +1010,14 @@ export default function App() {
               vbmetaTargets={vbmetaTargets}
               config={signerConfig}
               targetProject={targetProject}
+              outputMode={outputMode}
+              onChangeOutputMode={setOutputMode}
+              diagSummary={signerDiagSummary}
+              lastApplyResult={lastSignerApplyResult}
+              onOpenFolder={window.myporterDesktop?.openPath ? handleOpenFolder : undefined}
               onDiagnoseKeys={() => void handleDiagnoseSigner()}
               isDiagnosingKeys={isDiagSigner}
+              isSigning={isSigning}
               onGenerateKeystore={(name) => {
                 const created = generatePortableKeystore(name);
                 setKeystore(created);
@@ -882,20 +1055,7 @@ export default function App() {
               onUpdateConfig={(patch) =>
                 setSignerConfig((prev) => ({ ...prev, ...patch }))
               }
-              onRunAtomicSign={() => {
-                setApexTargets((prev) =>
-                  prev.map((a) =>
-                    a.action === 'resign_payload_and_envelope' ? { ...a, status: 'signed' } : a
-                  )
-                );
-                setVbmetaTargets((prev) => prev.map((v) => ({ ...v, status: 'patched' })));
-                setSignerConfig((prev) => ({ ...prev, lastSignedAt: new Date().toISOString() }));
-                addLog(
-                  'ok',
-                  'Atomic signer',
-                  'Re-signature parallèle APK/JAR, APEX/CAPEX, mac_permissions.xml et vbmeta*.img terminée.'
-                );
-              }}
+              onRunAtomicSign={() => void handleRunAtomicSign()}
               onLog={addLog}
             />
           )}

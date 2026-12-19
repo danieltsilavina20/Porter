@@ -1,15 +1,19 @@
 import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  FolderOpen,
   RotateCcw,
   ScanSearch,
   Wrench,
 } from 'lucide-react';
 import {
+  ApplyOutputResult,
   HalConfig,
+  HalDiagnosticsSummary,
   HalIssue,
   HalIssueType,
   HalResolutionStatus,
+  OutputMode,
 } from '../types/myporter';
 import { buildHalSummary } from '../engine/halEngine';
 
@@ -17,9 +21,15 @@ interface HalBlobViewProps {
   issues: HalIssue[];
   config: HalConfig;
   hasProjects: boolean;
+  outputMode: OutputMode;
+  onChangeOutputMode: (mode: OutputMode) => void;
+  diagSummary?: HalDiagnosticsSummary | null;
+  lastApplyResult?: ApplyOutputResult | null;
+  onOpenFolder?: (dirPath: string) => void;
   onUpdateConfig: (patch: Partial<HalConfig>) => void;
   onScan: () => void;
   isDiagnosing?: boolean;
+  isApplying?: boolean;
   onUpdateIssueStatus: (id: string, status: HalResolutionStatus) => void;
   onPatchAllSafe: () => void;
   onGoHome: () => void;
@@ -38,9 +48,15 @@ export function HalBlobView({
   issues,
   config,
   hasProjects,
+  outputMode,
+  onChangeOutputMode,
+  diagSummary,
+  lastApplyResult,
+  onOpenFolder,
   onUpdateConfig,
   onScan,
   isDiagnosing = false,
+  isApplying = false,
   onUpdateIssueStatus,
   onPatchAllSafe,
   onGoHome,
@@ -109,16 +125,83 @@ export function HalBlobView({
             <ScanSearch className="h-4 w-4 text-[#2563EB]" />
             <span>{isDiagnosing ? 'Diagnostic…' : 'Diagnostiquer'}</span>
           </button>
+          <select
+            value={outputMode}
+            onChange={(e) => onChangeOutputMode(e.target.value as OutputMode)}
+            aria-label="Destination des patchs HAL et BLOB"
+            className="rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 text-[12.5px] font-medium text-[#374151]"
+          >
+            <option value="out">Sortie : Miroir OUT (MIO Kitchen)</option>
+            <option value="target">Sortie : Dans la Cible (+ sauvegarde)</option>
+          </select>
           <button
             type="button"
             onClick={onPatchAllSafe}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+            disabled={isApplying}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] disabled:bg-[#93C5FD] whitespace-nowrap shrink-0"
           >
             <Wrench className="h-4 w-4" />
-            <span>Appliquer les patchs</span>
+            <span>{isApplying ? 'Application…' : 'Appliquer les patchs'}</span>
           </button>
         </div>
       </div>
+
+      {lastApplyResult && (
+        <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[13px] text-[#166534]">
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#16A34A]" />
+            <div>
+              <div className="font-semibold">
+                {lastApplyResult.writtenCount} fichier(s) traité(s) ({lastApplyResult.outputMode === 'out' ? 'miroir OUT prêt pour MIO Kitchen' : 'Cible patchée avec sauvegarde'})
+              </div>
+              <div className="font-mono text-[11.5px] mt-0.5 break-all">
+                {lastApplyResult.outputDir}
+              </div>
+              {lastApplyResult.backupDir && (
+                <div className="text-[11.5px] mt-0.5 font-mono">
+                  Sauvegarde : {lastApplyResult.backupDir}
+                </div>
+              )}
+            </div>
+          </div>
+          {onOpenFolder && (
+            <button
+              type="button"
+              onClick={() => onOpenFolder(lastApplyResult.outputDir)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#86EFAC] bg-white px-3.5 py-1.5 text-[12.5px] font-medium text-[#166534] hover:bg-[#DCFCE7] shrink-0"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span>Ouvrir le dossier</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {diagSummary && (
+        <div className="rounded-xl bg-white border border-[#E5E7EB] px-5 py-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-[12.5px] text-[#4B5563]">
+          <span>
+            <strong className="text-[#111827] font-mono tabular-nums">{diagSummary.baseSoCount}</strong> .so Base ·{' '}
+            <strong className="text-[#111827] font-mono tabular-nums">{diagSummary.targetSoCount}</strong> .so Cible
+          </span>
+          <span>
+            <strong className={`font-mono tabular-nums ${diagSummary.missingSoCount > 0 ? 'text-[#DC2626]' : 'text-[#16A34A]'}`}>
+              {diagSummary.missingSoCount}
+            </strong>{' '}
+            librairie(s) manquante(s)
+          </span>
+          <span>
+            <strong className="text-[#D97706] font-mono tabular-nums">{diagSummary.baseOverlaysCount}</strong> overlay(s) RRO Base absents
+          </span>
+          <span>
+            VINTF : <strong className="text-[#111827] font-mono tabular-nums">{diagSummary.vintfBaseCount}</strong> Base /{' '}
+            <strong className="text-[#111827] font-mono tabular-nums">{diagSummary.vintfTargetCount}</strong> Cible (
+            <strong className="text-[#D97706] font-mono tabular-nums">{diagSummary.missingVintfCount}</strong> écart(s))
+          </span>
+          <span>
+            ELF contrôlés : {diagSummary.elfCheckedBase} Base / {diagSummary.elfCheckedTarget} Cible
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl bg-white border border-[#E5E7EB] px-5 py-4">

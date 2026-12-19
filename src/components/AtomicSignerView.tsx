@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  FolderOpen,
   KeyRound,
   ScanSearch,
   ShieldAlert,
@@ -11,8 +12,10 @@ import {
 import {
   ApexTarget,
   KeystoreBundle,
+  OutputMode,
   RomProject,
   SignerConfig,
+  SignerDiagnosticsSummary,
   SigningCluster,
   VbmetaTarget,
 } from '../types/myporter';
@@ -24,6 +27,19 @@ import {
 } from '../engine/signerEngine';
 import { downloadTextFile, formatShortHex } from '../utils/download';
 
+export interface SignerApplyResult {
+  status: 'ok' | 'tools-missing' | 'preview';
+  outputMode: OutputMode;
+  outputDir: string;
+  backupDir?: string | null;
+  signedOk: number;
+  signedFailed: number;
+  preservedCount: number;
+  macReplacements: number;
+  vbmetaPatched: number;
+  error?: string;
+}
+
 interface AtomicSignerViewProps {
   keystore: KeystoreBundle | null;
   clusters: SigningCluster[];
@@ -31,6 +47,11 @@ interface AtomicSignerViewProps {
   vbmetaTargets: VbmetaTarget[];
   config: SignerConfig;
   targetProject: RomProject | null;
+  outputMode: OutputMode;
+  onChangeOutputMode: (mode: OutputMode) => void;
+  diagSummary?: SignerDiagnosticsSummary | null;
+  lastApplyResult?: SignerApplyResult | null;
+  onOpenFolder?: (dirPath: string) => void;
   onGenerateKeystore: (bundleName: string) => void;
   onLoadKeystore: (bundle: KeystoreBundle) => void;
   onToggleAutoLoadKey: (enabled: boolean) => void;
@@ -42,6 +63,7 @@ interface AtomicSignerViewProps {
   onUpdateConfig: (patch: Partial<SignerConfig>) => void;
   onDiagnoseKeys: () => void;
   isDiagnosingKeys?: boolean;
+  isSigning?: boolean;
   onRunAtomicSign: () => void;
   onLog: (level: 'info' | 'ok' | 'warn' | 'error', module: string, message: string) => void;
 }
@@ -55,6 +77,11 @@ export function AtomicSignerView({
   vbmetaTargets,
   config,
   targetProject,
+  outputMode,
+  onChangeOutputMode,
+  diagSummary,
+  lastApplyResult,
+  onOpenFolder,
   onGenerateKeystore,
   onLoadKeystore,
   onToggleAutoLoadKey,
@@ -63,6 +90,7 @@ export function AtomicSignerView({
   onUpdateConfig,
   onDiagnoseKeys,
   isDiagnosingKeys = false,
+  isSigning = false,
   onRunAtomicSign,
   onLog,
 }: AtomicSignerViewProps) {
@@ -143,17 +171,98 @@ export function AtomicSignerView({
             <ScanSearch className="h-4 w-4 text-[#2563EB]" />
             <span>{isDiagnosingKeys ? 'Scan des clés…' : 'Diagnostiquer les clés'}</span>
           </button>
+          <select
+            value={outputMode}
+            onChange={(e) => onChangeOutputMode(e.target.value as OutputMode)}
+            aria-label="Destination des fichiers re-signés"
+            className="rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 text-[12.5px] font-medium text-[#374151]"
+          >
+            <option value="out">Sortie : Miroir OUT (MIO Kitchen)</option>
+            <option value="target">Sortie : Sur place (+ sauvegarde)</option>
+          </select>
           <button
             type="button"
             onClick={onRunAtomicSign}
-            disabled={!keystore || sharedUidConflicts.length > 0}
+            disabled={!keystore || sharedUidConflicts.length > 0 || isSigning}
             className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] disabled:bg-[#93C5FD] whitespace-nowrap shrink-0"
           >
             <KeyRound className="h-4 w-4" />
-            <span>Exécuter Atomic Sign</span>
+            <span>{isSigning ? 'Signature…' : 'Exécuter Atomic Sign'}</span>
           </button>
         </div>
       </div>
+
+      {lastApplyResult && (
+        <div
+          className={`rounded-xl border px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[13px] ${
+            lastApplyResult.status === 'tools-missing' || lastApplyResult.signedFailed > 0
+              ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+              : 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            {lastApplyResult.status === 'tools-missing' || lastApplyResult.signedFailed > 0 ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#DC2626]" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#16A34A]" />
+            )}
+            <div>
+              <div className="font-semibold">
+                {lastApplyResult.status === 'tools-missing'
+                  ? 'Outils de signature absents'
+                  : lastApplyResult.status === 'preview'
+                    ? 'Aperçu prêt (mode navigateur)'
+                    : `${lastApplyResult.signedOk} archive(s) re-signée(s) · ${lastApplyResult.preservedCount} préservée(s) (hors chaîne)`}
+              </div>
+              {lastApplyResult.error ? (
+                <div className="text-[12px] mt-0.5">{lastApplyResult.error}</div>
+              ) : (
+                <div className="text-[12px] mt-0.5">
+                  mac_permissions.xml : {lastApplyResult.macReplacements} remplacement(s) · VBMeta : {lastApplyResult.vbmetaPatched} patché(s) · Échecs : {lastApplyResult.signedFailed}
+                </div>
+              )}
+              <div className="font-mono text-[11.5px] mt-0.5 break-all">
+                {lastApplyResult.outputDir}
+              </div>
+              {lastApplyResult.backupDir && (
+                <div className="font-mono text-[11.5px] mt-0.5 break-all">
+                  Sauvegarde : {lastApplyResult.backupDir}
+                </div>
+              )}
+            </div>
+          </div>
+          {onOpenFolder && lastApplyResult.status !== 'preview' && (
+            <button
+              type="button"
+              onClick={() => onOpenFolder(lastApplyResult.outputDir)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-current/25 bg-white px-3.5 py-1.5 text-[12.5px] font-medium hover:bg-white/80 shrink-0"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span>Ouvrir le dossier</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {diagSummary && (
+        <div className="rounded-xl bg-white border border-[#E5E7EB] px-5 py-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-[12.5px] text-[#4B5563]">
+          <span>
+            <strong className="text-[#111827] font-mono tabular-nums">{diagSummary.scannedArchives}</strong> archive(s) analysée(s)
+          </span>
+          <span>
+            <strong className="text-[#2563EB] font-mono tabular-nums">{diagSummary.trustChainGroups}</strong> groupe(s) dans la chaîne de confiance
+          </span>
+          <span>
+            <strong className="text-[#16A34A] font-mono tabular-nums">{diagSummary.standaloneGroups}</strong> hors chaîne (préservés)
+          </span>
+          <span>
+            <strong className="text-[#D97706] font-mono tabular-nums">{diagSummary.vendorCollisionCount}</strong> partagé(s) vendor Base
+          </span>
+          <span>
+            <strong className="text-[#111827] font-mono tabular-nums">{diagSummary.macSignaturesFound}</strong> signature(s) dans mac_permissions.xml
+          </span>
+        </div>
+      )}
 
       {sharedUidConflicts.length > 0 && (
         <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 flex items-start gap-2.5 text-[13px] text-[#991B1B]">
@@ -364,7 +473,22 @@ export function AtomicSignerView({
                       <span className="font-mono font-semibold text-[#111827]">
                         Clé {cluster.mappedKeyRole}
                       </span>
-                      <span className="text-[11.5px] font-mono text-[#2563EB]">
+                      <span
+                        className={`text-[11.5px] font-medium ${
+                          cluster.trustScope === 'standalone'
+                            ? 'text-[#16A34A]'
+                            : cluster.trustScope === 'vendor_shared'
+                              ? 'text-[#D97706]'
+                              : 'text-[#2563EB]'
+                        }`}
+                      >
+                        {cluster.trustScope === 'standalone'
+                          ? 'Hors chaîne (préservée)'
+                          : cluster.trustScope === 'vendor_shared'
+                            ? 'Partagée vendor Base'
+                            : 'Chaîne de confiance'}
+                      </span>
+                      <span className="text-[11.5px] font-mono text-[#6B7280]">
                         SHA-256 : {formatShortHex(cluster.certFingerprint)}
                       </span>
                       {cluster.sharedUserId && (
@@ -379,7 +503,7 @@ export function AtomicSignerView({
                         ·
                       </span>
                       <span className="text-[#111827] font-medium tabular-nums">
-                        {cluster.packages.length} app(s) à re-signer ensemble
+                        {cluster.packages.length} app(s)
                       </span>
                       <span aria-hidden="true" className="text-[#D1D5DB]">
                         ·
@@ -388,6 +512,9 @@ export function AtomicSignerView({
                         {cluster.partitions.join(', ')}
                       </span>
                     </div>
+                    {cluster.trustReason && (
+                      <p className="mt-1 text-[12px] text-[#374151]">{cluster.trustReason}</p>
+                    )}
                     <p className="mt-1 text-[12px] font-mono text-[#6B7280] break-all">
                       {cluster.packages.slice(0, 12).join(', ')}
                       {cluster.packages.length > 12 ? ` … (+${cluster.packages.length - 12} autres)` : ''}

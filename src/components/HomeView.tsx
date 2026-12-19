@@ -41,8 +41,21 @@ declare global {
       ) => Promise<{ stdout: string; stderr: string }>;
       applyBuildProp?: (
         projectPath: string,
-        files: Record<string, string>,
-        report: string,
+        payload: Record<string, unknown>,
+        mode: 'out' | 'target',
+        outDir?: string
+      ) => Promise<{ stdout: string; stderr: string }>;
+      applyHalPatches?: (
+        projectPath: string,
+        basePath: string,
+        issues: unknown[],
+        mode: 'out' | 'target',
+        outDir?: string
+      ) => Promise<{ stdout: string; stderr: string }>;
+      runAtomicSign?: (
+        projectPath: string,
+        basePath: string,
+        payload: Record<string, unknown>,
         mode: 'out' | 'target',
         outDir?: string
       ) => Promise<{ stdout: string; stderr: string }>;

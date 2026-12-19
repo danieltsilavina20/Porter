@@ -49,6 +49,7 @@ export interface RomProject {
   partitions: PartitionInfo[];
   vbmetaImages: string[];
   rawBuildProps: Partial<Record<PartitionName, string>>;
+  rawBuildPropFiles?: Record<string, string>;
   rawFsConfigs: Partial<Record<PartitionName, string>>;
   rawFileContexts: Partial<Record<PartitionName, string>>;
   rawVintfManifest?: string;
@@ -111,6 +112,7 @@ export interface BuildPropConfig {
   targetPartitions: PartitionName[];
   protectSystemApi: boolean;
   preserveTargetFingerprint: boolean;
+  preferBaseDeviceIdentity: boolean;
   syncDisplayDensity: boolean;
   syncHardwareProps: boolean;
   appliedAt?: string;
@@ -180,18 +182,46 @@ export interface KeystoreBundle {
   keys: KeyEntry[];
 }
 
+export type TrustChainScope = 'trust_chain' | 'vendor_shared' | 'standalone';
+
 export interface SigningCluster {
   id: string;
   certFingerprint: string;
+  certDerHexPrefix?: string;
   mappedKeyRole: AospKeyRole;
   sharedUserId?: string;
   packages: string[];
   partitions: PartitionName[];
   touchesBaseVendor: boolean;
+  inMacPermissions?: boolean;
+  trustScope?: TrustChainScope;
+  trustReason?: string;
   conflictWarning?: string;
   resolution: 'resign_with_cluster_key' | 'preserve_original' | 'sync_vendor_mac';
   zipalign16k: boolean;
   elf16kCompatible: boolean;
+}
+
+export interface SignerDiagnosticsSummary {
+  scannedArchives: number;
+  truncated?: boolean;
+  keyGroupsFound: number;
+  trustChainGroups: number;
+  standaloneGroups: number;
+  vendorCollisionCount: number;
+  macSignaturesFound: number;
+}
+
+export interface HalDiagnosticsSummary {
+  baseSoCount: number;
+  targetSoCount: number;
+  missingSoCount: number;
+  baseOverlaysCount: number;
+  vintfBaseCount: number;
+  vintfTargetCount: number;
+  missingVintfCount: number;
+  elfCheckedBase: number;
+  elfCheckedTarget: number;
 }
 
 export interface ApexTarget {

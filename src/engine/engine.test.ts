@@ -5,6 +5,7 @@ import {
   diffBuildProps,
   detectSdkRegression,
   explainPropForHumans,
+  patchBuildPropContentExact,
   serializeMergedBuildProp,
 } from './propEngine';
 import { compareVintfManifestAndMatrix } from './halEngine';
@@ -37,6 +38,7 @@ test('propEngine protects critical Android API keys against regression', () => {
       targetPartitions: ['system', 'system_ext', 'product'],
       protectSystemApi: true,
       preserveTargetFingerprint: true,
+      preferBaseDeviceIdentity: true,
       syncDisplayDensity: true,
       syncHardwareProps: true,
     }
@@ -148,6 +150,7 @@ test('propEngine produces accurate plain-French labels and diagnostic report', (
       targetPartitions: ['system', 'system_ext', 'product', 'mi_ext'],
       protectSystemApi: true,
       preserveTargetFingerprint: true,
+      preferBaseDeviceIdentity: true,
       syncDisplayDensity: true,
       syncHardwareProps: true,
     }
@@ -173,4 +176,60 @@ test('propEngine produces accurate plain-French labels and diagnostic report', (
   assert.match(report, /LUNARIS/);
   assert.match(report, /EVOX/);
   assert.match(report, /ro\.sf\.lcd_density/);
+});
+
+test('propEngine keeps Base device identity and patches build.prop with 100% exact original format', () => {
+  const items = diffBuildProps(
+    DEMO_TARGET_PROJECT.rawBuildProps,
+    DEMO_BASE_PROJECT.rawBuildProps,
+    {
+      targetPartitions: ['system', 'system_ext', 'product'],
+      protectSystemApi: true,
+      preserveTargetFingerprint: true,
+      preferBaseDeviceIdentity: true,
+      syncDisplayDensity: true,
+      syncHardwareProps: true,
+    }
+  );
+
+  const model = items.find((i) => i.key === 'ro.product.model');
+  const device = items.find((i) => i.key === 'ro.product.device');
+  assert.ok(model);
+  assert.ok(device);
+  assert.equal(model.decision, 'use_base');
+  assert.equal(device.decision, 'use_base');
+
+  const modelExp = explainPropForHumans(model);
+  assert.match(modelExp.humanTitle, /modèle/i);
+
+  const original = [
+    '# Original header comment',
+    '',
+    'ro.system.build.version.sdk=36',
+    'ro.product.device=raphael',
+    '# Inline section comment',
+    'ro.product.model=Redmi K20 Pro',
+    'ro.sf.lcd_density=560',
+    '',
+  ].join('\n');
+
+  const patched = patchBuildPropContentExact(
+    original,
+    {
+      'ro.product.device': 'tucana',
+      'ro.product.model': 'Mi Note 10',
+    },
+    { 'ro.product.marketname': 'Mi Note 10' }
+  );
+
+  assert.ok(!patched.includes('MyPorter'));
+  const lines = patched.trimEnd().split('\n');
+  assert.equal(lines[0], '# Original header comment');
+  assert.equal(lines[1], '');
+  assert.equal(lines[2], 'ro.system.build.version.sdk=36');
+  assert.equal(lines[3], 'ro.product.device=tucana');
+  assert.equal(lines[4], '# Inline section comment');
+  assert.equal(lines[5], 'ro.product.model=Mi Note 10');
+  assert.equal(lines[6], 'ro.sf.lcd_density=560');
+  assert.equal(lines[7], 'ro.product.marketname=Mi Note 10');
 });

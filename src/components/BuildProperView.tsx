@@ -170,8 +170,8 @@ export function BuildProperView({
             aria-label="Destination des fichiers appliqués"
             className="rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 text-[12.5px] font-medium text-[#374151]"
           >
-            <option value="out">Sortie : Dossier OUT (sans risque)</option>
-            <option value="target">Sortie : Dans la Cible (+ sauvegarde)</option>
+            <option value="out">Sortie : Dossier OUT (format original exact)</option>
+            <option value="target">Sortie : Remplacer dans Cible (+ sauvegarde)</option>
           </select>
 
           <button
@@ -335,24 +335,29 @@ export function BuildProperView({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-[13px]">
             {[
               {
-                key: 'protectSystemApi' as const,
-                label: 'Verrouiller SDK, VNDK, API level et Treble (recommandé)',
-                desc: 'Empêche de casser le démarrage Android 12 à 17.',
+                key: 'preferBaseDeviceIdentity' as const,
+                label: 'Garder le nom et modèle du téléphone de la Base',
+                desc: 'Affiche votre vrai appareil dans Paramètres (ex. tucana au lieu de raphael), sans casser la ROM.',
               },
               {
-                key: 'preserveTargetFingerprint' as const,
-                label: 'Garder le nom et l’empreinte de la Cible',
-                desc: 'Votre téléphone affichera l’identité de la ROM portée.',
+                key: 'protectSystemApi' as const,
+                label: 'Verrouiller SDK, VNDK, API level et Treble (Cible)',
+                desc: 'Protège l’intégrité et le démarrage Android 12 à 17.',
               },
               {
                 key: 'syncDisplayDensity' as const,
-                label: 'Prendre la taille écran (DPI) de la Base',
-                desc: 'Évite les icônes trop grosses ou trop petites.',
+                label: 'Prendre l’affichage écran (DPI, couleurs) de la Base',
+                desc: 'Évite les icônes trop grosses ou mal calibrées.',
               },
               {
                 key: 'syncHardwareProps' as const,
-                label: 'Prendre les réglages matériels (SoC, caméra, son) de la Base',
-                desc: 'Assure que votre appareil photo, Wi-Fi et son fonctionnent.',
+                label: 'Prendre les réglages matériels (SoC, caméra, son, réseau) de la Base',
+                desc: 'Assure la compatibilité physique avec le vendor de la Base.',
+              },
+              {
+                key: 'preserveTargetFingerprint' as const,
+                label: 'Garder l’empreinte logicielle (fingerprint) de la Cible',
+                desc: 'Conserve la cohérence interne de la ROM portée (modifiez si besoin).',
               },
             ].map((rule) => (
               <label
@@ -372,6 +377,9 @@ export function BuildProperView({
               </label>
             ))}
           </div>
+          <p className="text-[12px] text-[#6B7280]">
+            Format original 100 % préservé : aucun commentaire ajouté, aucun réordonnancement. Seules les valeurs modifiées sont remplacées dans leurs fichiers d’origine.
+          </p>
         </section>
       )}
 
