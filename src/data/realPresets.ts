@@ -402,26 +402,92 @@ ro.adb.secure=1
 # end of file
 `;
 
+export const REAL_RAPHAEL_SYSTEM_DLKM_PROP = `####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.system_dlkm.brand=Xiaomi
+ro.product.system_dlkm.device=raphael
+ro.product.system_dlkm.manufacturer=Xiaomi
+ro.product.system_dlkm.model=Mi 9T Pro
+ro.product.system_dlkm.name=raphael
+ro.system_dlkm.build.date=Wed Dec  9 13:30:24 UTC 2026
+ro.system_dlkm.build.date.utc=1796823024
+ro.system_dlkm.build.fingerprint=google/bluejay_beta/bluejay:CANARY/ZP11.261016.008/16754936:user/release-keys
+ro.system_dlkm.build.id=BP4A.251205.006
+ro.system_dlkm.build.tags=release-keys
+ro.system_dlkm.build.type=user
+ro.system_dlkm.build.version.incremental=1796823024
+ro.system_dlkm.build.version.release=16
+ro.system_dlkm.build.version.release_or_codename=16
+ro.system_dlkm.build.version.sdk=36
+ro.system_dlkm.build.version.sdk_full=36.1
+# end of file
+`;
+
 export const PRELOADED_TARGET_RAPHAEL: TargetProjectData = {
   id: 'target-lunaris-raphael',
-  name: 'Lunaris A16 — raphael (exemple réel)',
+  name: 'Lunaris A16 — raphael (4 partitions réelles)',
   path: '/exemple/Lunaris_A16_raphael',
   sourceType: 'preset',
   rawBuildProps: {
     system: REAL_RAPHAEL_SYSTEM_PROP,
     product: REAL_RAPHAEL_PRODUCT_PROP,
     system_ext: REAL_RAPHAEL_SYSTEM_EXT_PROP,
+    system_dlkm: REAL_RAPHAEL_SYSTEM_DLKM_PROP,
   },
   buildPropPaths: {
     system: 'system/system/build.prop',
     product: 'product/etc/build.prop',
     system_ext: 'system_ext/etc/build.prop',
+    system_dlkm: 'system_dlkm/etc/build.prop',
+  },
+  importedAt: new Date().toISOString(),
+};
+
+/**
+ * Exact 4-partition audit state sent by the user after patching system/product/system_ext:
+ * system, product, system_ext already say tucana / Mi Note 10, while system_dlkm is STILL
+ * raphael / Mi 9T Pro!
+ */
+export const PRELOADED_TARGET_USER_AUDIT: TargetProjectData = {
+  id: 'target-lunaris-audit',
+  name: 'Lunaris A16 — votre audit actuel (4 partitions)',
+  path: '/audit/Lunaris_A16_tucana_partiel',
+  sourceType: 'preset',
+  rawBuildProps: {
+    system: REAL_RAPHAEL_SYSTEM_PROP
+      .replace(/^ro\.product\.system\.device=raphael$/m, 'ro.product.system.device=tucana')
+      .replace(/^ro\.product\.system\.model=Mi 9T Pro$/m, 'ro.product.system.model=Mi Note 10')
+      .replace(/^ro\.product\.system\.name=raphael$/m, 'ro.product.system.name=tucana')
+      .replace(/^ro\.build\.flavor=raphael-user$/m, 'ro.build.flavor=tucana-user')
+      .replace(/^ro\.lineage\.device=raphael$/m, 'ro.lineage.device=tucana')
+      .replace(/^ro\.lunaris\.device=raphael$/m, 'ro.lunaris.device=tucana'),
+    product: REAL_RAPHAEL_PRODUCT_PROP
+      .replace(/^ro\.product\.product\.device=raphael$/m, 'ro.product.product.device=tucana')
+      .replace(/^ro\.product\.product\.model=Mi 9T Pro$/m, 'ro.product.product.model=Mi Note 10')
+      .replace(/^ro\.product\.product\.name=raphael$/m, 'ro.product.product.name=tucana')
+      .replace(/^ro\.build\.flavor=raphael-user$/m, 'ro.build.flavor=tucana-user')
+      .replace(/^ro\.lineage\.device=raphael$/m, 'ro.lineage.device=tucana')
+      .replace(/^ro\.lunaris\.device=raphael$/m, 'ro.lunaris.device=tucana'),
+    system_ext: REAL_RAPHAEL_SYSTEM_EXT_PROP
+      .replace(/^ro\.product\.system_ext\.device=raphael$/m, 'ro.product.system_ext.device=tucana')
+      .replace(/^ro\.product\.system_ext\.model=Mi 9T Pro$/m, 'ro.product.system_ext.model=Mi Note 10')
+      .replace(/^ro\.product\.system_ext\.name=raphael$/m, 'ro.product.system_ext.name=tucana'),
+    system_dlkm: REAL_RAPHAEL_SYSTEM_DLKM_PROP,
+  },
+  buildPropPaths: {
+    system: 'system/system/build.prop',
+    product: 'product/etc/build.prop',
+    system_ext: 'system_ext/etc/build.prop',
+    system_dlkm: 'system_dlkm/etc/build.prop',
   },
   importedAt: new Date().toISOString(),
 };
 
 /**
  * Real verified essential data from:
+ * - android_device_xiaomi_tucana-16.2 (tree provided by user)
  * - https://github.com/LineageOS/android_device_xiaomi_tucana
  * - https://github.com/LineageOS/android_device_xiaomi_sm6150-common
  * - Official MIUI 13 Global final baseline (V13.0.2.0.RFDMIXM)
@@ -429,9 +495,13 @@ export const PRELOADED_TARGET_RAPHAEL: TargetProjectData = {
 export const TUCANA_DEVICE_PROFILE: DeviceProfile = {
   id: 'preset-xiaomi-tucana',
   sourceType: 'preset',
-  sourceLabel: 'Profil intégré (LineageOS Device Tree)',
+  sourceLabel: 'Profil intégré (tucana-16.2 + sm6150-common)',
   sourceUrl: 'https://github.com/LineageOS/android_device_xiaomi_tucana',
-  commonTreeRepo: 'https://github.com/LineageOS/android_device_xiaomi_sm6150-common',
+  commonTreeRepo: 'android_device_xiaomi_sm6150-common',
+  treeBranch: '16.2',
+  detectedTrees: ['android_device_xiaomi_tucana-16.2'],
+  settingsOverlays: ['overlay/packages/apps/Settings/res/values/lunaris_strings.xml'],
+  rroOverlays: ['TucanaWifiOverlay'],
   codename: 'tucana',
   brand: 'Xiaomi',
   manufacturer: 'Xiaomi',
@@ -459,11 +529,11 @@ export const TUCANA_DEVICE_PROFILE: DeviceProfile = {
     'ro.sf.lcd_density': '440',
   },
   notes: [
-    'Hérite du dépôt commun LineageOS/android_device_xiaomi_sm6150-common.',
-    'Plateforme matérielle Snapdragon 730G (SM7150 / famille sm6150-common), variante globale M1910F4G (Mi CC9 Pro en Chine).',
+    'Arbre repéré : android_device_xiaomi_tucana-16.2 (dépendance sm6150-common).',
+    'Overlay Settings repéré : overlay/packages/apps/Settings/res/values/lunaris_strings.xml — contrôle directement « À propos du téléphone » sur Lunaris.',
+    'RRO Overlay détecté : TucanaWifiOverlay.',
     'Propriété Netflix BSP issue de sm6150-common/system.prop : Q6150-17263-1 (différente de raphael / Q855-16947-1).',
-    'Dernier firmware officiel Xiaomi : MIUI 13 Android 11 (V13.0.2.0.RFDMIXM Global / V13.0.2.0.RFDEUXM EEA).',
-    'Dalle 1080 × 2340 (6,47", ~398 ppi) : densité système courante 440 dpi.',
+    'Dernier firmware officiel Xiaomi : MIUI 13 Android 11 (V13.0.2.0.RFDMIXM Global · M1910F4G).',
   ],
   updatedAt: new Date().toISOString(),
 };

@@ -1,14 +1,28 @@
-export type PartitionName = 'system' | 'product' | 'system_ext' | 'mi_ext' | 'vendor' | 'odm';
+export type PartitionName =
+  | 'system'
+  | 'product'
+  | 'system_ext'
+  | 'system_dlkm'
+  | 'mi_ext'
+  | 'vendor'
+  | 'vendor_dlkm'
+  | 'odm';
 
-export type TargetPartitionName = 'system' | 'product' | 'system_ext' | 'mi_ext';
+export type TargetPartitionName = PartitionName;
 
 export type PropZone = 'identity' | 'protected' | 'hardware' | 'only_base' | 'other';
 
-export type BaseSourceType = 'preset' | 'github-tree' | 'local-tree' | 'rom-base' | 'manual';
+export type BaseSourceType = 'preset' | 'zip-tree' | 'github-tree' | 'local-tree' | 'rom-base' | 'manual';
 
 export type OutputMode = 'out' | 'target';
 
 export type StepId = 'sources' | 'plan' | 'diff';
+
+export interface LineageDependencyEntry {
+  repository: string;
+  targetPath: string;
+  branch?: string;
+}
 
 export interface DeviceProfile {
   id: string;
@@ -16,6 +30,14 @@ export interface DeviceProfile {
   sourceLabel: string;
   sourceUrl?: string;
   commonTreeRepo?: string;
+  treeArchiveName?: string;
+  treeBranch?: string;
+  detectedTrees?: string[];
+  settingsOverlays?: string[];
+  rroOverlays?: string[];
+  settingsStrings?: Record<string, string>;
+  boardInfo?: string[];
+  lineageDependencies?: LineageDependencyEntry[];
   codename: string;
   brand: string;
   manufacturer: string;
@@ -42,6 +64,7 @@ export interface TargetProjectData {
   sourceType: 'preset' | 'files' | 'mio-kitchen';
   rawBuildProps: Partial<Record<TargetPartitionName, string>>;
   buildPropPaths: Partial<Record<TargetPartitionName, string>>;
+  overlayApks?: string[];
   importedAt: string;
 }
 
@@ -89,7 +112,13 @@ export interface TargetRadarSummary {
   setupWizardKeysCount: number;
   hardwareCautionCount: number;
   partitionsPresent: TargetPartitionName[];
+  missingAuditPartitions: TargetPartitionName[];
   duplicateKeysCount: number;
+  codenamesByPartition: Partial<Record<TargetPartitionName, string>>;
+  modelsByPartition: Partial<Record<TargetPartitionName, string>>;
+  residualCodenames: string[];
+  residualModels: string[];
+  overlayApks: string[];
 }
 
 export interface LineDiffRow {

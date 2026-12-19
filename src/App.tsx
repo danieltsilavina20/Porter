@@ -20,6 +20,7 @@ import {
 } from './types/myporter';
 import {
   PRELOADED_TARGET_RAPHAEL,
+  PRELOADED_TARGET_USER_AUDIT,
   TUCANA_DEVICE_PROFILE,
 } from './data/realPresets';
 import {
@@ -32,6 +33,7 @@ import {
 } from './engine/propEngine';
 import {
   extractDeviceTreeFromFiles,
+  extractDeviceTreeFromZipFile,
   fetchGithubDeviceTree,
 } from './engine/deviceTreeEngine';
 import { downloadTextFile } from './utils/download';
@@ -43,8 +45,14 @@ const STORAGE_KEY = 'myporter_buildprop_v2';
 
 function detectPartitionFromFilename(name: string): PartitionName | null {
   const low = name.toLowerCase();
-  if (low.includes('system_ext')) return 'system_ext';
-  if (low.includes('mi_ext')) return 'mi_ext';
+  if (low.includes('system_dlkm') || low.includes('systemdklm') || low.includes('systemdlkm')) {
+    return 'system_dlkm';
+  }
+  if (low.includes('vendor_dlkm') || low.includes('vendordklm') || low.includes('vendordlkm')) {
+    return 'vendor_dlkm';
+  }
+  if (low.includes('system_ext') || low.includes('systemext')) return 'system_ext';
+  if (low.includes('mi_ext') || low.includes('miext')) return 'mi_ext';
   if (low.includes('product')) return 'product';
   if (low.includes('vendor')) return 'vendor';
   if (low.includes('odm')) return 'odm';
@@ -55,6 +63,8 @@ function detectPartitionFromFilename(name: string): PartitionName | null {
 }
 
 function detectPartitionSmart(fileName: string, content: string): PartitionName {
+  if (/ro\.product\.system_dlkm\./.test(content)) return 'system_dlkm';
+  if (/ro\.product\.vendor_dlkm\./.test(content)) return 'vendor_dlkm';
   if (/ro\.product\.system_ext\./.test(content)) return 'system_ext';
   if (/ro\.product\.product\./.test(content)) return 'product';
   if (/ro\.product\.vendor\./.test(content)) return 'vendor';
@@ -69,7 +79,7 @@ export function App() {
   const [step, setStep] = useState<StepId>('sources');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [target, setTarget] = useState<TargetProjectData>(PRELOADED_TARGET_RAPHAEL);
+  const [target, setTarget] = useState<TargetProjectData>(PRELOADED_TARGET_USER_AUDIT);
   const [baseRom, setBaseRom] = useState<BaseRomData | null>(null);
   const [profile, setProfile] = useState<DeviceProfile>(() => {
     try {
@@ -146,6 +156,7 @@ export function App() {
         projectPath?: string;
         rawBuildProps?: Partial<Record<TargetPartitionName, string>>;
         buildPropPaths?: Partial<Record<TargetPartitionName, string>>;
+        overlayApks?: string[];
       };
       setTarget({
         id: `mio-${Date.now()}`,
@@ -154,6 +165,7 @@ export function App() {
         sourceType: 'mio-kitchen',
         rawBuildProps: parsed.rawBuildProps ?? {},
         buildPropPaths: parsed.buildPropPaths ?? {},
+        overlayApks: parsed.overlayApks ?? [],
         importedAt: new Date().toISOString(),
       });
       setLastSuccess(null);
@@ -258,6 +270,27 @@ export function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setLastError(`Lecture GitHub impossible : ${msg}`);
+    } finally {
+      setIsFetchingTree(false);
+    }
+  };
+
+  const handleImportTreeZip = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setIsFetchingTree(true);
+    setLastError(null);
+    try {
+      const extracted = await extractDeviceTreeFromZipFile(file);
+      setProfile(extracted);
+      notify(
+        `Archive ZIP analysée : ${extracted.model} (${extracted.codename})${
+          extracted.settingsOverlays?.length ? ` · ${extracted.settingsOverlays.length} overlay(s) Settings repéré(s)` : ''
+        }.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLastError(`Lecture du ZIP impossible : ${msg}`);
     } finally {
       setIsFetchingTree(false);
     }
@@ -541,7 +574,12 @@ export function App() {
           </div>
 
           <div className="text-[12.5px] text-[#6B7280] font-mono whitespace-nowrap">
-            {radar.detectedCodename ?? 'cible'} → {profile.codename}
+            {radar.detectedCodename ?? 'cible'}
+            {radar.residualCodenames.length > 0 ? (
+              <span className="text-[#B45309]"> (+ {radar.residualCodenames.join(', ')})</span>
+            ) : null}
+            {' → '}
+            {profile.codename}
           </div>
         </header>
 
@@ -563,12 +601,18 @@ export function App() {
                 isFetchingTree={isFetchingTree}
                 isSyncingTarget={isSyncingTarget}
                 isSyncingBase={isSyncingBase}
+                lastError={lastError}
                 onPickTargetDir={handlePickTargetDir}
                 onImportTargetFiles={handleImportTargetFiles}
+                onLoadAuditPreset={() => {
+                  setTarget(PRELOADED_TARGET_USER_AUDIT);
+                  setLastSuccess(null);
+                  notify('Votre audit 4 partitions (system_dlkm encore raphael) chargé.');
+                }}
                 onResetTargetPreset={() => {
                   setTarget(PRELOADED_TARGET_RAPHAEL);
                   setLastSuccess(null);
-                  notify('Exemple réel Lunaris raphael rechargé.');
+                  notify('Exemple complet Lunaris raphael (4 partitions) chargé.');
                 }}
                 onPickBaseDir={handlePickBaseDir}
                 onImportBaseFiles={handleImportBaseFiles}
@@ -576,6 +620,7 @@ export function App() {
                   setBaseRom(null);
                   notify('ROM de base retirée.');
                 }}
+                onImportTreeZip={handleImportTreeZip}
                 onFetchGithubTree={handleFetchGithubTree}
                 onImportLocalTreeFiles={handleImportLocalTreeFiles}
                 onUpdateProfile={(patch) =>
@@ -591,7 +636,7 @@ export function App() {
                 }}
                 onResetTucanaPreset={() => {
                   setProfile(TUCANA_DEVICE_PROFILE);
-                  notify('Profil vérifié Xiaomi Mi Note 10 (tucana) chargé.');
+                  notify('Profil vérifié Xiaomi Mi Note 10 (tucana-16.2) chargé.');
                 }}
                 onContinue={() => setStep('plan')}
               />

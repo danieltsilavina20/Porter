@@ -54,9 +54,7 @@ export function DiffOutputView({
     () => TARGET_PARTITIONS.filter((p) => typeof target.rawBuildProps[p] === 'string'),
     [target]
   );
-  const [selectedPart, setSelectedPart] = useState<TargetPartitionName>(
-    availablePartitions[0] ?? 'system'
-  );
+  const [selectedPart, setSelectedPart] = useState<TargetPartitionName | null>(null);
   const [showFullFile, setShowFullFile] = useState(false);
 
   const diffsByPart = useMemo(() => {
@@ -74,9 +72,14 @@ export function DiffOutputView({
     0
   );
 
-  const activePart = availablePartitions.includes(selectedPart)
-    ? selectedPart
-    : availablePartitions[0] ?? 'system';
+  const firstChangedPart = availablePartitions.find(
+    (p) => (diffsByPart[p]?.modifiedCount ?? 0) + (diffsByPart[p]?.addedCount ?? 0) > 0
+  );
+
+  const activePart =
+    selectedPart && availablePartitions.includes(selectedPart)
+      ? selectedPart
+      : firstChangedPart ?? availablePartitions[0] ?? 'system';
   const activeDiff = diffsByPart[activePart];
 
   const handleDownloadActiveFile = () => {

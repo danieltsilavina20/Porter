@@ -14,7 +14,18 @@ export const TARGET_PARTITIONS: TargetPartitionName[] = [
   'system',
   'product',
   'system_ext',
+  'system_dlkm',
   'mi_ext',
+  'vendor',
+  'vendor_dlkm',
+  'odm',
+];
+
+const AUDIT_OVERRIDE_PARTITIONS: TargetPartitionName[] = [
+  'system_dlkm',
+  'vendor',
+  'vendor_dlkm',
+  'odm',
 ];
 
 export interface ParsedPropLine {
@@ -77,7 +88,7 @@ const IDENTITY_DESC_REGEX = /^ro\.build\.description$/i;
 const PROTECTED_SETUP_WIZARD_REGEX = /^(ro\.setupwizard\.|setupwizard\.)/i;
 
 const PROTECTED_BOOT_REGEX =
-  /^ro\.(system|product|system_ext|vendor|odm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package|maintainer)|^ro\.(lineage|crdroid|evolution)\.build/i;
+  /^ro\.(system|product|system_ext|system_dlkm|vendor|vendor_dlkm|odm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package|maintainer)|^ro\.(lineage|crdroid|evolution)\.build/i;
 
 const HARDWARE_CAUTION_REGEX =
   /^ro\.netflix\.bsp_rev$|^ro\.bpf\.kver_override$|^ro\.sf\.lcd_density$|^persist\.sys\.hbmservice_file$|^persist\.sys\.udfps\.|^persist\.vendor\.audio|^audio\.offload\.|^vendor\.camera\.|^camera\.disable_zsl_mode$|^persist\.vendor\.camera\.|^persist\.vendor\.cne\.|^persist\.vendor\.dpm\.|^persist\.vendor\.color\.|^persist\.vendor\.ssr\.|^ro\.vendor\.qti\.|^debug\.gralloc\.|^debug\.sf\.|^ro\.surface_flinger\.uclamp|^persist\.data\.|^persist\.rmnet\.|^persist\.dbg\.(volte|vt|wfc)_avail_ovr$|^ro\.hardware\.|^ro\.soc\.|^ro\.board\.platform$|^ro\.chipname$/i;
@@ -120,6 +131,13 @@ export function buildTargetRadar(target: TargetProjectData): TargetRadarSummary 
   const partitionsPresent = TARGET_PARTITIONS.filter(
     (p) => typeof target.rawBuildProps[p] === 'string' && target.rawBuildProps[p]!.trim().length > 0
   );
+  const missingAuditPartitions = AUDIT_OVERRIDE_PARTITIONS.filter(
+    (p) => !partitionsPresent.includes(p)
+  );
+  const codenamesByPartition: Partial<Record<TargetPartitionName, string>> = {};
+  const modelsByPartition: Partial<Record<TargetPartitionName, string>> = {};
+  const allCodenames = new Set<string>();
+  const allModels = new Set<string>();
 
   for (const part of partitionsPresent) {
     const content = target.rawBuildProps[part] ?? '';
@@ -149,11 +167,15 @@ export function buildTargetRadar(target: TargetProjectData): TargetRadarSummary 
         hardwareCautionCount += 1;
       }
 
-      if (!detectedCodename && IDENTITY_DEVICE_REGEX.test(line.key) && line.value) {
-        detectedCodename = line.value;
+      if (IDENTITY_DEVICE_REGEX.test(line.key) && line.value) {
+        if (!detectedCodename) detectedCodename = line.value;
+        if (!codenamesByPartition[part]) codenamesByPartition[part] = line.value;
+        allCodenames.add(line.value);
       }
-      if (!detectedModel && IDENTITY_MODEL_REGEX.test(line.key) && line.value) {
-        detectedModel = line.value;
+      if (IDENTITY_MODEL_REGEX.test(line.key) && line.value) {
+        if (!detectedModel) detectedModel = line.value;
+        if (!modelsByPartition[part]) modelsByPartition[part] = line.value;
+        allModels.add(line.value);
       }
       if (!detectedAndroidVersion && /^ro\.(system\.)?build\.version\.release$/.test(line.key)) {
         detectedAndroidVersion = line.value;
@@ -183,6 +205,13 @@ export function buildTargetRadar(target: TargetProjectData): TargetRadarSummary 
     }
   }
 
+  const residualCodenames = Array.from(allCodenames).filter(
+    (c) => detectedCodename && c.toLowerCase() !== detectedCodename.toLowerCase()
+  );
+  const residualModels = Array.from(allModels).filter(
+    (m) => detectedModel && m.toLowerCase() !== detectedModel.toLowerCase()
+  );
+
   const isSpoofedFingerprint = Boolean(
     detectedFingerprint &&
       detectedCodename &&
@@ -206,7 +235,13 @@ export function buildTargetRadar(target: TargetProjectData): TargetRadarSummary 
     setupWizardKeysCount,
     hardwareCautionCount,
     partitionsPresent,
+    missingAuditPartitions,
     duplicateKeysCount,
+    codenamesByPartition,
+    modelsByPartition,
+    residualCodenames,
+    residualModels,
+    overlayApks: target.overlayApks ?? [],
   };
 }
 
@@ -221,7 +256,9 @@ function lookupBaseRomValue(
     'system',
     'product',
     'system_ext',
+    'system_dlkm',
     'vendor',
+    'vendor_dlkm',
     'odm',
     'mi_ext',
   ];
@@ -250,11 +287,27 @@ function resolveIdentityProposal(
     return { value: profile.extractedProps[key], source: 'device-tree' };
   }
   if (IDENTITY_DEVICE_REGEX.test(key)) {
-    return { value: profile.codename, source: profile.sourceType === 'github-tree' || profile.sourceType === 'local-tree' ? 'device-tree' : 'profile' };
+    return {
+      value: profile.codename,
+      source:
+        profile.sourceType === 'zip-tree' ||
+        profile.sourceType === 'github-tree' ||
+        profile.sourceType === 'local-tree'
+          ? 'device-tree'
+          : 'profile',
+    };
   }
   if (IDENTITY_MODEL_REGEX.test(key)) {
     const val = /marketname/i.test(key) ? profile.marketName || profile.model : profile.model;
-    return { value: val, source: profile.sourceType === 'github-tree' || profile.sourceType === 'local-tree' ? 'device-tree' : 'profile' };
+    return {
+      value: val,
+      source:
+        profile.sourceType === 'zip-tree' ||
+        profile.sourceType === 'github-tree' ||
+        profile.sourceType === 'local-tree'
+          ? 'device-tree'
+          : 'profile',
+    };
   }
   if (IDENTITY_NAME_REGEX.test(key)) {
     return { value: profile.codename, source: 'profile' };
@@ -535,7 +588,7 @@ export function buildSurgicalPlan(
   // 5) Optional `only_base` keys from Base ROM or Device Tree (NEVER enabled by default!)
   const candidateAdditions = new Map<string, { value: string; source: PropTargetHit['valueSource'] }>();
   if (baseRom) {
-    for (const part of ['system', 'product', 'system_ext'] as PartitionName[]) {
+    for (const part of ['system', 'product', 'system_ext', 'system_dlkm'] as PartitionName[]) {
       const map = parseBuildPropMap(baseRom.rawBuildProps[part] ?? '');
       for (const [k, v] of Object.entries(map)) {
         if (!v) continue;
@@ -724,14 +777,47 @@ export function buildDiagnosticReport(
     '=== RAPPORT MYPORTER — BUILD.PROP CHIRURGICAL ===',
     `ROM Cible     : ${target.name} (${radar.detectedCodename ?? 'inconnu'} / ${radar.detectedModel ?? 'inconnu'})`,
     `Android / SDK : ${radar.detectedAndroidVersion ?? '?'} (SDK ${radar.detectedSdk ?? '?'})`,
+    `Partitions    : ${radar.partitionsPresent.join(', ') || 'aucune'}`,
     `Appareil Base : ${profile.brand} ${profile.model} (${profile.codename})`,
-    `Source Base   : ${profile.sourceLabel}${profile.sourceUrl ? ` — ${profile.sourceUrl}` : ''}`,
+    `Source Base   : ${profile.sourceLabel}${profile.treeArchiveName ? ` — ${profile.treeArchiveName}` : profile.sourceUrl ? ` — ${profile.sourceUrl}` : ''}`,
     `Format        : 100 % original préservé (aucun commentaire ajouté, aucun réordonnancement)`,
     '',
+  ];
+
+  if (radar.residualCodenames.length > 0 || radar.residualModels.length > 0) {
+    lines.push('--- IDENTITÉS RÉSIDUELLES DÉTECTÉES ---');
+    for (const p of radar.partitionsPresent) {
+      const c = radar.codenamesByPartition[p];
+      const m = radar.modelsByPartition[p];
+      if (c || m) lines.push(`  [${p}] ${m ?? '?'} (${c ?? '?'})`);
+    }
+    lines.push('');
+  }
+
+  if (radar.missingAuditPartitions.length > 0) {
+    lines.push(
+      `À vérifier si « Mi 9T » persiste : partitions absentes de l'analyse (${radar.missingAuditPartitions.join(', ')}).`
+    );
+  }
+  if (profile.settingsOverlays && profile.settingsOverlays.length > 0) {
+    lines.push(
+      `Overlays Settings détectés dans le Device Tree : ${profile.settingsOverlays.join(', ')}`
+    );
+  }
+  if (radar.overlayApks.length > 0) {
+    lines.push(
+      `APK d'overlay repérés dans la cible : ${radar.overlayApks.join(', ')}`
+    );
+  }
+  if (radar.missingAuditPartitions.length > 0 || (profile.settingsOverlays?.length ?? 0) > 0 || radar.overlayApks.length > 0) {
+    lines.push('');
+  }
+
+  lines.push(
     `Clés protégées (verrouillées, anti-crash Setup Wizard) : ${hits.filter((h) => h.locked).length}`,
     `Modifications actives : ${changedKeysList.length}`,
-    '',
-  ];
+    ''
+  );
 
   for (const h of hits) {
     if (!h.enabled || h.locked) continue;

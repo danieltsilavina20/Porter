@@ -188,7 +188,11 @@ export function SurgicalPlanView({
             <option value="system">system</option>
             <option value="product">product</option>
             <option value="system_ext">system_ext</option>
+            <option value="system_dlkm">system_dlkm</option>
             <option value="mi_ext">mi_ext</option>
+            <option value="vendor">vendor</option>
+            <option value="vendor_dlkm">vendor_dlkm</option>
+            <option value="odm">odm</option>
           </select>
         </div>
       </div>

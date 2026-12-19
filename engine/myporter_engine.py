@@ -748,7 +748,17 @@ def mio_sync(project_dir: Path) -> Dict:
     )
     partitions = [
         name
-        for name in ("system", "system_ext", "product", "odm", "vendor", "mi_ext", "boot")
+        for name in (
+            "system",
+            "system_ext",
+            "product",
+            "system_dlkm",
+            "odm",
+            "vendor",
+            "vendor_dlkm",
+            "mi_ext",
+            "boot",
+        )
         if (project_dir / name).is_dir()
     ]
 
@@ -916,6 +926,23 @@ def mio_sync(project_dir: Path) -> Dict:
     except ValueError:
         board_api_int = 0
 
+    overlay_apks: List[str] = []
+    ov_re = re.compile(r"(settings|lunaris|lineage|deviceinfo|about|framework-res)", re.IGNORECASE)
+    for part in ("product", "system_ext", "vendor", "odm"):
+        ov_dir = project_dir / part / "overlay"
+        if not ov_dir.is_dir():
+            ov_dir = project_dir / part / part / "overlay"
+        if not ov_dir.is_dir():
+            continue
+        try:
+            for apk in sorted(ov_dir.rglob("*.apk")):
+                if len(overlay_apks) >= 40:
+                    break
+                if ov_re.search(apk.name):
+                    overlay_apks.append(str(apk.relative_to(project_dir)))
+        except OSError:
+            pass
+
     return {
         "projectPath": str(project_dir),
         "projectName": project_dir.name,
@@ -924,6 +951,7 @@ def mio_sync(project_dir: Path) -> Dict:
         "partitions": partitions,
         "partitionStats": partition_stats,
         "vbmetaImages": vbmeta,
+        "overlayApks": overlay_apks,
         "rawBuildProps": raw_build_props,
         "buildPropPaths": build_prop_paths,
         "rawFsConfigs": raw_fs_configs,
@@ -1928,7 +1956,16 @@ def apply_build_prop(
     pending_writes: List[Tuple[Path, str]] = []
 
     for part in all_parts:
-        if part not in ("system", "system_ext", "product", "vendor", "odm", "mi_ext"):
+        if part not in (
+            "system",
+            "system_ext",
+            "product",
+            "system_dlkm",
+            "vendor",
+            "vendor_dlkm",
+            "odm",
+            "mi_ext",
+        ):
             continue
         existing_files = _find_partition_build_props(project_dir, part)
         reps = replacements_by_part.get(part) or {}

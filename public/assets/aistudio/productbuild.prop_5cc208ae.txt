@@ -1,0 +1,169 @@
+####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.product.brand=Xiaomi
+ro.product.product.device=tucana
+ro.product.product.manufacturer=Xiaomi
+ro.product.product.model=Mi Note 10
+ro.product.product.name=tucana
+ro.product.build.date=Wed Dec  9 13:30:24 UTC 2026
+ro.product.build.date.utc=1796823024
+ro.product.build.fingerprint=google/bluejay_beta/bluejay:CANARY/ZP11.261016.008/16754936:user/release-keys
+ro.product.build.id=BP4A.251205.006
+ro.product.build.tags=release-keys
+ro.product.build.type=user
+ro.product.build.version.incremental=1796823024
+ro.product.build.version.release=16
+ro.product.build.version.release_or_codename=16
+ro.product.build.version.sdk=36
+ro.product.build.version.sdk_full=36.1
+####################################
+# from gen_build_prop.py:generate_build_info
+####################################
+# begin build properties
+ro.build.fingerprint=google/bluejay_beta/bluejay:CANARY/ZP11.261016.008/16754936:user/release-keys
+ro.build.id=BP4A.251205.006
+ro.build.display.id=BP4A.251205.006 release-keys
+ro.build.version.incremental=1796823024
+ro.build.version.sdk=36
+ro.build.version.sdk_full=36.1
+ro.build.version.preview_sdk=0
+ro.build.version.preview_sdk_fingerprint=REL
+ro.build.version.codename=REL
+ro.build.version.all_codenames=REL
+ro.build.version.known_codenames=Base,Base11,Cupcake,Donut,Eclair,Eclair01,EclairMr1,Froyo,Gingerbread,GingerbreadMr1,Honeycomb,HoneycombMr1,HoneycombMr2,IceCreamSandwich,IceCreamSandwichMr1,JellyBean,JellyBeanMr1,JellyBeanMr2,Kitkat,KitkatWatch,Lollipop,LollipopMr1,M,N,NMr1,O,OMr1,P,Q,R,S,Sv2,Tiramisu,UpsideDownCake,VanillaIceCream,Baklava
+ro.build.version.release=16
+ro.build.version.release_or_codename=16
+ro.build.version.release_or_preview_display=16
+ro.build.version.security_patch=2026-12-01
+ro.build.version.base_os=
+ro.build.version.min_supported_target_sdk=28
+ro.build.date=Wed Dec  9 13:30:24 UTC 2026
+ro.build.date.utc=1796823024
+ro.build.type=user
+ro.build.user=android-build
+ro.build.host=r-ba66ca79fe6c0e24-xlre
+ro.build.tags=release-keys
+ro.build.flavor=tucana-user
+ro.lineage.device=tucana
+ro.lunaris.device=tucana
+# ro.product.cpu.abi and ro.product.cpu.abi2 are obsolete,
+# use ro.product.cpu.abilist instead.
+ro.product.cpu.abi=arm64-v8a
+ro.product.locale=en-US
+ro.wifi.channels=
+# Do not try to parse description or thumbprint
+ro.build.description=raphael-user 11 RKQ1.200826.002 V12.5.2.0.RFKMIXM release-keys
+# end build properties
+####################################
+# from device/xiaomi/sm8150-common/product.prop
+####################################
+# Audio
+ro.config.media_vol_steps=25
+ro.config.vc_call_vol_steps=10
+ro.config.ring_vol_steps=15
+ro.config.notification_vol_steps=15
+ro.config.alarm_vol_steps=15
+# eBPF
+ro.bpf.kver_override=5.10.239
+####################################
+# from variable ADDITIONAL_PRODUCT_PROPERTIES
+####################################
+dalvik.vm.systemservercompilerfilter=speed-profile
+ro.product.build.16k_page.enabled=false
+ro.product.page_size=4096
+ro.build.characteristics=default
+ro.product.cpu.pagesize.max=4096
+ro.dalvik.vm.enable_uffd_gc=true
+####################################
+# from variable PRODUCT_PRODUCT_PROPERTIES
+####################################
+persist.wm.extensions.enabled=true
+dalvik.vm.debug.alloc=0
+ro.url.legal=http://www.google.com/intl/%s/mobile/android/basic/phone-legal.html
+ro.url.legal.android_privacy=http://www.google.com/intl/%s/mobile/android/basic/privacy.html
+ro.error.receiver.system.apps=com.google.android.gms
+ro.setupwizard.enterprise_mode=1
+ro.atrace.core.services=com.google.android.gms,com.google.android.gms.ui,com.google.android.gms.persistent
+ro.setupwizard.rotation_locked=true
+ro.com.google.ime.theme_id=5
+ro.opa.eligible_device=true
+ro.com.android.wifi-watchlist=GoogleGuest
+ro.setupwizard.network_required=false
+ro.setupwizard.gservices_delay=-1
+ro.setupwizard.mode=OPTIONAL
+setupwizard.feature.predeferred_enabled=false
+drm.service.enabled=true
+persist.sys.dun.override=0
+persist.sys.disable_rescue=true
+ro.input.video_enabled=false
+is_expressive_design_enabled=true
+pm.dexopt.downgrade_after_inactive_days=10
+dalvik.vm.enable_pr_dexopt=true
+dalvik.vm.finalizer-timeout-ms=40000
+dalvik.vm.ps-min-first-save-ms=150000
+audio.safemedia.bypass=1
+persist.sys.display_refresh_rates_list=
+persist.sys.battery_bypass_supported=false
+persist.sys.hbmservice_file=/sys/class/backlight/panel0-backlight/hbm_mode
+persist.display.reality.engine.enabled=false
+persist.display.color.advanced.enabled=false
+persist.sys.udfps.custom=true
+ro.surface_flinger.uclamp.min=135
+persist.sys.ax_emoji_style=android
+ro.com.google.clientidbase=android-xiaomi
+persist.sys.strictmode.disable=true
+ro.control_privapp_permissions=enforce
+debug.graphics.game_default_frame_rate.disabled=true
+ro.storage_manager.enabled=true
+dalvik.vm.launchercompilerfilter=speed
+dalvik.vm.systemuicompilerfilter=speed
+ro.lunaris.build.version=3.14
+ro.lunaris.display.version=v3.14-20261209
+ro.lunaris.version=16.0
+ro.lunaris.package.type=GMS-OFFICIAL
+persist.sys.with_google_apps=true
+ro.opa.eligible_device=true
+ro.setupwizard.enterprise_mode=1
+ro.setupwizard.esim_cid_ignore=00000001
+setupwizard.feature.baseline_setupwizard_enabled=true
+setupwizard.feature.day_night_mode_enabled=true
+setupwizard.feature.default_locale_enhancement_enabled=true
+setupwizard.feature.device_info_icon_enabled=true
+setupwizard.feature.enable_gil=
+setupwizard.feature.enable_gil_logging=true
+setupwizard.feature.enable_minors_setup_flow=true
+setupwizard.feature.enable_parental_notice_activity=true
+setupwizard.feature.enable_parental_setup=true
+setupwizard.feature.enhanced_setup_design_metrics=true
+setupwizard.feature.is_suw_onboarding_contract_enabled=true
+setupwizard.feature.joined_up_loading=true
+setupwizard.feature.locale_agnostic_enabled=true
+setupwizard.feature.enable_quick_start_flow=true
+setupwizard.feature.enable_restore_anytime=true
+setupwizard.feature.enable_wifi_tracker=true
+setupwizard.feature.lifecycle_refactoring=true
+setupwizard.feature.notification_refactoring=true
+setupwizard.feature.portal_notification=true
+setupwizard.feature.provisioning_profile_mode=true
+setupwizard.theme=glif_expressive
+ro.config.ringtone=Your_new_adventure.ogg
+ro.config.notification_sound=Eureka.ogg
+ro.config.alarm_alert=Fresh_start.ogg
+ro.lineagelegal.url=https://lineageos.org/legal
+media.recorder.show_manufacturer_and_model=true
+ro.support_one_handed_mode=true
+net.tethering.noprovisioning=true
+ro.com.android.mobiledata=false
+dalvik.vm.heapstartsize=16m
+dalvik.vm.heapgrowthlimit=256m
+dalvik.vm.heapsize=512m
+dalvik.vm.heaptargetutilization=0.5
+dalvik.vm.heapminfree=8m
+dalvik.vm.heapmaxfree=32m
+dalvik.vm.madvise.vdexfile.size=31457280
+dalvik.vm.madvise.odexfile.size=31457280
+dalvik.vm.madvise.artfile.size=0
+ro.lmk.medium=700
+# end of file
