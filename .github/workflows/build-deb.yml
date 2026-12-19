@@ -26,9 +26,9 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --legacy-peer-deps
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
       - name: Run unit tests (core porting engine)
@@ -43,7 +43,7 @@ jobs:
         run: |
           mkdir -p offline-tools
           # Build minimal offline JRE with jlink (cuts ~180MB compared to full JDK)
-          jlink --add-modules java.base,java.logging,java.security.jgss,java.xml \
+          jlink --add-modules java.base,java.logging,java.security.jgss,java.xml,jdk.crypto.ec \
             --strip-debug --no-man-pages --no-header-files --compress=2 \
             --output offline-tools/jre
           # Copy system Linux utilities required for offline ELF & filesystem checks
@@ -76,6 +76,9 @@ jobs:
             --sdk_root=/tmp/android-sdk "build-tools;35.0.0" > /dev/null
           set -o pipefail
           cp /tmp/android-sdk/build-tools/35.0.0/zipalign offline-tools/zipalign
+          if [ -d /tmp/android-sdk/build-tools/35.0.0/lib64 ]; then
+            cp -r /tmp/android-sdk/build-tools/35.0.0/lib64 offline-tools/lib64
+          fi
           cp /tmp/android-sdk/build-tools/35.0.0/lib/apksigner.jar offline-tools/apksigner.jar
           chmod +x offline-tools/zipalign
           sha256sum offline-tools/avbtool.py offline-tools/zipalign offline-tools/apksigner.jar > offline-tools/SHA256SUMS.txt
@@ -86,7 +89,7 @@ jobs:
 
       - name: Install Electron & electron-builder (CI only)
         run: |
-          npm install --no-save --no-audit --no-fund electron@^35.0.0 electron-builder@^26.0.0
+          npm install --legacy-peer-deps --no-save --no-audit --no-fund electron@^35.0.0 electron-builder@^26.0.0
 
       - name: Package Ubuntu .deb via electron-builder
         run: |
@@ -98,6 +101,7 @@ jobs:
             -c.extraMetadata.version="1.0.0" \
             -c.extraMetadata.main="desktop/main.cjs" \
             -c.extraMetadata.author="MyPorter <contact@myporter.local>" \
+            -c.extraMetadata.homepage="https://github.com/myporter/myporter" \
             -c.extraMetadata.description="Outil desktop Ubuntu 100 % hors-ligne pour le portage chirurgical de custom ROMs Android 12 à 17." \
             --linux deb --publish never
 
