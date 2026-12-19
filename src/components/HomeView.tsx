@@ -34,6 +34,19 @@ declare global {
         projectPath: string,
         extraArgs?: string[]
       ) => Promise<{ stdout: string; stderr: string }>;
+      runEngine?: (
+        action: string,
+        projectPath: string,
+        extraArgs?: string[]
+      ) => Promise<{ stdout: string; stderr: string }>;
+      applyBuildProp?: (
+        projectPath: string,
+        files: Record<string, string>,
+        report: string,
+        mode: 'out' | 'target',
+        outDir?: string
+      ) => Promise<{ stdout: string; stderr: string }>;
+      openPath?: (targetPath: string) => Promise<boolean>;
     };
   }
 }
@@ -50,6 +63,110 @@ export function HomeView({
   const targetInputRef = useRef<HTMLInputElement>(null);
   const baseInputRef = useRef<HTMLInputElement>(null);
 
+  const syncDesktopDirectory = async (role: 'target' | 'base', dirPath: string) => {
+    const runner = window.myporterDesktop?.runEngine ?? window.myporterDesktop?.runPrivileged;
+    if (!runner) return;
+    try {
+      onLog('info', 'Accueil', `Analyse en cours de ${dirPath}…`);
+      const res = await runner('mio-sync', dirPath);
+      const parsed = JSON.parse(res.stdout) as {
+        projectPath: string;
+        projectName?: string;
+        mioConfigSynced: boolean;
+        configFiles: string[];
+        partitions: string[];
+        partitionStats?: Record<string, { fileCount: number; hasBuildProp: boolean; propCount: number }>;
+        vbmetaImages: string[];
+        rawBuildProps?: RomProject['rawBuildProps'];
+        buildPropPaths?: RomProject['buildPropPaths'];
+        rawFsConfigs?: RomProject['rawFsConfigs'];
+        rawFileContexts?: RomProject['rawFileContexts'];
+        rawVintfManifest?: string;
+        rawVintfMatrix?: string;
+        rawMacPermissions?: Record<string, string>;
+        apexTargets?: RomProject['loadedApexTargets'];
+        artItems?: RomProject['loadedArtItems'];
+        elfInfo?: RomProject['elfSummary'];
+        totalPropKeys?: number;
+        metadata?: {
+          deviceCodename?: string;
+          romBrand?: string;
+          androidVersion?: string;
+          sdkLevel?: number;
+          vndkVersion?: number;
+          boardApiLevel?: number;
+          securityPatch?: string;
+          fingerprint?: string;
+          pageSize?: '16KB' | '4KB' | 'mixed';
+        };
+      };
+      const name = parsed.projectName || dirPath.split('/').filter(Boolean).pop() || role;
+      const meta = parsed.metadata ?? {};
+      const rawBuildProps = parsed.rawBuildProps ?? {};
+      const totalKeys = parsed.totalPropKeys ?? 0;
+
+      const imported: RomProject = {
+        id: `${role}-${Date.now()}`,
+        role,
+        name,
+        path: parsed.projectPath,
+        sourceType: 'mio-kitchen',
+        deviceCodename: meta.deviceCodename || name.slice(0, 24),
+        romBrand: meta.romBrand || (role === 'target' ? 'Cible MIO Kitchen' : 'Base MIO Kitchen'),
+        androidVersion: meta.androidVersion || '?',
+        sdkLevel: meta.sdkLevel || 0,
+        vndkVersion: meta.vndkVersion || 0,
+        boardApiLevel: meta.boardApiLevel || 0,
+        architecture: 'arm64-v8a',
+        pageSize: meta.pageSize || 'mixed',
+        dynamicPartitions: true,
+        securityPatch: meta.securityPatch || 'Non détecté',
+        fingerprint: meta.fingerprint || 'Non détecté',
+        mioConfigSynced: parsed.mioConfigSynced,
+        mioConfigFiles: parsed.configFiles,
+        partitions: parsed.partitions.map((p) => {
+          const stats = parsed.partitionStats?.[p];
+          return {
+            name: p as RomProject['partitions'][number]['name'],
+            fsType: p === 'boot' ? 'boot' : 'erofs',
+            sizeMb: 0,
+            fileCount: stats?.fileCount ?? 0,
+            hasFsConfig: parsed.configFiles.some((f) => f.includes(`${p}_fs_config`)),
+            hasFileContexts: parsed.configFiles.some((f) => f.includes(`${p}_file_contexts`)),
+            preservedFromBase: role === 'base' && (p === 'vendor' || p === 'boot' || p === 'odm'),
+            hasBuildProp: Boolean(stats?.hasBuildProp ?? rawBuildProps[p as keyof typeof rawBuildProps]),
+            pageAlignment: meta.pageSize || 'mixed',
+          };
+        }),
+        vbmetaImages: parsed.vbmetaImages,
+        rawBuildProps,
+        buildPropPaths: parsed.buildPropPaths,
+        totalPropKeys: totalKeys,
+        rawFsConfigs: parsed.rawFsConfigs ?? {},
+        rawFileContexts: parsed.rawFileContexts ?? {},
+        rawVintfManifest: parsed.rawVintfManifest,
+        rawVintfMatrix: parsed.rawVintfMatrix,
+        rawMacPermissions: parsed.rawMacPermissions ?? {},
+        loadedApexTargets: parsed.apexTargets ?? [],
+        loadedArtItems: parsed.artItems ?? [],
+        elfSummary: parsed.elfInfo,
+        importedAt: new Date().toISOString(),
+      };
+      onImportProject(role, imported);
+      onLog(
+        totalKeys > 0 ? 'ok' : 'warn',
+        'Accueil',
+        `${role === 'target' ? 'Cible' : 'Base'} « ${name} » chargée : ${totalKeys} clés build.prop, ${parsed.configFiles.length} config(s), ${(parsed.apexTargets ?? []).length} APEX, ${parsed.vbmetaImages.length} VBMeta.`
+      );
+    } catch (err) {
+      onLog(
+        'error',
+        'Accueil',
+        `Impossible de synchroniser le dossier MIO Kitchen : ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
   const handleDesktopPick = async (role: 'target' | 'base') => {
     if (!window.myporterDesktop?.pickDirectory) {
       if (role === 'target') targetInputRef.current?.click();
@@ -62,63 +179,7 @@ export function HomeView({
         : 'Sélectionner le projet MIO Kitchen (BASE)'
     );
     if (!dirPath) return;
-
-    try {
-      const res = await window.myporterDesktop.runPrivileged('mio-sync', dirPath);
-      const parsed = JSON.parse(res.stdout) as {
-        projectPath: string;
-        mioConfigSynced: boolean;
-        configFiles: string[];
-        partitions: string[];
-        vbmetaImages: string[];
-      };
-      const name = dirPath.split('/').filter(Boolean).pop() || role;
-      const imported: RomProject = {
-        id: `${role}-${Date.now()}`,
-        role,
-        name,
-        path: parsed.projectPath,
-        sourceType: 'mio-kitchen',
-        deviceCodename: name.slice(0, 18),
-        romBrand: role === 'target' ? 'Projet MIO Kitchen (Cible)' : 'Projet MIO Kitchen (Base)',
-        androidVersion: '15',
-        sdkLevel: 35,
-        vndkVersion: 34,
-        boardApiLevel: 34,
-        architecture: 'arm64-v8a',
-        pageSize: 'mixed',
-        dynamicPartitions: true,
-        securityPatch: 'Auto',
-        fingerprint: 'Détecté au scan build.prop',
-        mioConfigSynced: parsed.mioConfigSynced,
-        mioConfigFiles: parsed.configFiles,
-        partitions: parsed.partitions.map((p) => ({
-          name: p as RomProject['partitions'][number]['name'],
-          fsType: p === 'boot' ? 'boot' : 'erofs',
-          sizeMb: 0,
-          fileCount: 0,
-          hasFsConfig: parsed.configFiles.some((f) => f.includes(`${p}_fs_config`)),
-          hasFileContexts: parsed.configFiles.some((f) => f.includes(`${p}_file_contexts`)),
-          preservedFromBase: role === 'base' && (p === 'vendor' || p === 'boot' || p === 'odm'),
-          hasBuildProp: p !== 'boot',
-          pageAlignment: 'mixed',
-        })),
-        vbmetaImages: parsed.vbmetaImages,
-        rawBuildProps: {},
-        rawFsConfigs: {},
-        rawFileContexts: {},
-        rawMacPermissions: {},
-        importedAt: new Date().toISOString(),
-      };
-      onImportProject(role, imported);
-      onLog('ok', 'Accueil', `Projet ${role === 'target' ? 'Cible' : 'Base'} synchronisé depuis ${dirPath}`);
-    } catch (err) {
-      onLog(
-        'error',
-        'Accueil',
-        `Impossible de synchroniser le dossier MIO Kitchen : ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
+    await syncDesktopDirectory(role, dirPath);
   };
 
   const handleFileUpload = async (role: 'target' | 'base', files: FileList | null) => {
@@ -222,8 +283,8 @@ export function HomeView({
     const isTarget = role === 'target';
     const title = isTarget ? 'Projet principal (Cible)' : 'Projet de référence (Base)';
     const subtitle = isTarget
-      ? 'Partitions system, system_ext, product et mi_ext décompressées par MIO Kitchen.'
-      : 'Source matérielle : le vendor et le boot de cette base sont conservés intacts.';
+      ? 'Partitions system, system_ext, product et mi_ext (MIO Kitchen).'
+      : 'Source matérielle : le vendor et le boot de la base restent intacts.';
 
     const firstFsConfig = project ? Object.values(project.rawFsConfigs)[0] ?? '' : '';
     const firstFileContexts = project ? Object.values(project.rawFileContexts)[0] ?? '' : '';
@@ -334,6 +395,20 @@ export function HomeView({
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-3">
+                  <span className="text-[#6B7280]">Clés build.prop lues</span>
+                  <span
+                    className={`font-mono font-semibold tabular-nums ${
+                      (project.totalPropKeys ?? Object.keys(project.rawBuildProps).length) > 0
+                        ? 'text-[#16A34A]'
+                        : 'text-[#DC2626]'
+                    }`}
+                  >
+                    {project.totalPropKeys !== undefined
+                      ? `${project.totalPropKeys} clé(s)`
+                      : `${Object.keys(project.rawBuildProps).length} partition(s)`}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
                   <span className="text-[#6B7280]">Images VBMeta</span>
                   <span className="font-mono text-[#111827] tabular-nums">
                     {project.vbmetaImages.length} image(s)
@@ -365,7 +440,13 @@ export function HomeView({
             <div className="flex flex-wrap items-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => void handleDesktopPick(role)}
+                onClick={() => {
+                  if (project.sourceType === 'mio-kitchen' && window.myporterDesktop?.runEngine) {
+                    void syncDesktopDirectory(role, project.path);
+                  } else {
+                    void handleDesktopPick(role);
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[12.5px] font-medium text-[#374151] hover:bg-[#F8F9FB] whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="h-3.5 w-3.5" />

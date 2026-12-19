@@ -232,3 +232,201 @@ export function serializeMergedBuildProp(items: PropDiffItem[], partition: Parti
   }
   return [...header, ...lines].join('\n') + '\n';
 }
+
+export function explainPropForHumans(item: PropDiffItem): {
+  humanTitle: string;
+  humanWhy: string;
+} {
+  const k = item.key.toLowerCase();
+  if (/\.version\.sdk$/.test(k)) {
+    return {
+      humanTitle: 'Version technique Android (SDK)',
+      humanWhy: 'Si on change ce chiffre, les applis système et le démarrage risquent de crasher. Gardez la valeur de la Cible.',
+    };
+  }
+  if (/\.version\.release/.test(k)) {
+    return {
+      humanTitle: 'Numéro de version Android affiché',
+      humanWhy: 'Doit correspondre au système installé (Cible) pour éviter les bugs système.',
+    };
+  }
+  if (/vndk\.version/.test(k)) {
+    return {
+      humanTitle: 'Compatibilité pilotes (VNDK)',
+      humanWhy: 'Assure le dialogue entre Android et les pilotes matériels. Clé critique verrouillée.',
+    };
+  }
+  if (/api_level/.test(k)) {
+    return {
+      humanTitle: 'Niveau d’API matériel',
+      humanWhy: 'Lié au processeur et au vendor d’origine. Ne pas modifier sans raison précise.',
+    };
+  }
+  if (/abilist/.test(k)) {
+    return {
+      humanTitle: 'Architecture processeur (64/32 bits)',
+      humanWhy: 'Changer ce réglage empêche le téléphone de démarrer (crash zygote).',
+    };
+  }
+  if (/dynamic_partitions|treble|apex\.updatable/.test(k)) {
+    return {
+      humanTitle: 'Structure des partitions / APEX',
+      humanWhy: 'Réglage fondamental de démarrage Android 12–17. Gardez impérativement la Cible.',
+    };
+  }
+  if (/lcd_density|override_density|\.density$/.test(k)) {
+    return {
+      humanTitle: 'Taille d’affichage (DPI écran)',
+      humanWhy: 'Détermine la taille des icônes et du texte sur votre écran physique : prendre la Base évite un écran zoomé ou minuscule.',
+    };
+  }
+  if (/color_saturation|color_mode|enable_hwc|sf\.|refresh_rate|display|hdr|hwui/.test(k)) {
+    return {
+      humanTitle: 'Rendu écran / couleurs / fluidité',
+      humanWhy: 'Réglage graphique lié à la dalle écran et au GPU de votre appareil de Base.',
+    };
+  }
+  if (/debug\..*log|disableadblogs|enableadblogs|log\.tag|logd/.test(k)) {
+    return {
+      humanTitle: 'Journaux techniques (logs)',
+      humanWhy: 'Active ou masque des messages de diagnostic internes ; sans risque pour le matériel.',
+    };
+  }
+  if (/camera|cam\./.test(k)) {
+    return {
+      humanTitle: 'Appareil photo',
+      humanWhy: 'Indispensable pour que les capteurs photo du téléphone de Base fonctionnent correctement.',
+    };
+  }
+  if (/audio|volume|sound|dolby|voice/.test(k)) {
+    return {
+      humanTitle: 'Son & Audio',
+      humanWhy: 'Adapte les haut-parleurs, micros et Bluetooth audio au matériel de la Base.',
+    };
+  }
+  if (/media\.|codec|c2\.|omx/.test(k)) {
+    return {
+      humanTitle: 'Décodage vidéo / Multimédia',
+      humanWhy: 'S’aligne sur les puces vidéo matérielles du téléphone de Base.',
+    };
+  }
+  if (/wifi|bluetooth|bt\.|nfc|telephony|ril\.|radio|ims|net\./.test(k)) {
+    return {
+      humanTitle: 'Réseau / Wi-Fi / 4G-5G / Bluetooth',
+      humanWhy: 'Lié au modem et aux antennes de la ROM de Base (à reprendre en général depuis Base).',
+    };
+  }
+  if (/ui\.version|miui\.|hyperos|oplus\.version|rom\.version/.test(k)) {
+    return {
+      humanTitle: 'Version de l’interface ROM',
+      humanWhy: 'Identifie la surcouche logicielle (MIUI / HyperOS / custom ROM) de la Cible.',
+    };
+  }
+  if (/ro\.soc\.|soc\.model|hardware|board\.platform|chipname|platform|arch/.test(k)) {
+    return {
+      humanTitle: 'Processeur / carte mère (SoC)',
+      humanWhy: 'Doit correspondre au processeur réel du téléphone de Base.',
+    };
+  }
+  if (/fingerprint/.test(k)) {
+    return {
+      humanTitle: 'Empreinte d’identification ROM',
+      humanWhy: 'Sert à identifier la version logicielle (et influe sur Play Integrity / mises à jour).',
+    };
+  }
+  if (/model|device|brand|manufacturer|product\.name/.test(k)) {
+    return {
+      humanTitle: 'Nom / modèle du téléphone',
+      humanWhy: 'Contrôle le nom affiché dans À propos du téléphone et la reconnaissance par les applis.',
+    };
+  }
+  if (/security_patch/.test(k)) {
+    return {
+      humanTitle: 'Date du correctif de sécurité',
+      humanWhy: 'Information de sécurité exposée par la ROM.',
+    };
+  }
+  if (/debug\.|log\./.test(k)) {
+    return {
+      humanTitle: 'Réglage technique de diagnostic',
+      humanWhy: 'Sans impact majeur sur le matériel ; la valeur de la Cible est conservée par défaut.',
+    };
+  }
+  if (item.category === 'hardware') {
+    return {
+      humanTitle: 'Paramètre matériel / vendor',
+      humanWhy: 'Généralement lié au matériel de la Base (vendor conservé).',
+    };
+  }
+  if (item.category === 'identity') {
+    return {
+      humanTitle: 'Identité logicielle',
+      humanWhy: 'Décrit la ROM cible (nom, version, signature).',
+    };
+  }
+  if (item.status === 'only_base') {
+    return {
+      humanTitle: 'Présent uniquement dans la Base',
+      humanWhy: 'Ligne absente de la Cible : ajoutez-la seulement si elle est liée au matériel de votre téléphone.',
+    };
+  }
+  if (item.status === 'only_target') {
+    return {
+      humanTitle: 'Présent uniquement dans la Cible',
+      humanWhy: 'Fonction propre à la ROM cible : gardée par défaut.',
+    };
+  }
+  return {
+    humanTitle: 'Paramètre système Android',
+    humanWhy:
+      item.recommendedDecision === 'use_base'
+        ? 'Conseillé de reprendre la Base pour rester compatible avec le matériel.'
+        : 'Conseillé de garder la Cible pour préserver les fonctions de la ROM.',
+  };
+}
+
+export function buildPropDiagnosticReport(
+  items: PropDiffItem[],
+  targetName: string,
+  baseName: string
+): string {
+  const diffs = items.filter((i) => i.status !== 'identical');
+  const conflicts = diffs.filter((i) => i.status === 'conflict');
+  const keptTarget = diffs.filter((i) => i.decision === 'keep_target');
+  const usedBase = diffs.filter((i) => i.decision === 'use_base');
+  const custom = diffs.filter((i) => i.decision === 'custom');
+  const protectedCount = items.filter((i) => i.protected).length;
+
+  const lines: string[] = [
+    '=== RAPPORT MYPORTER — FUSION BUILD.PROP ===',
+    `Cible : ${targetName}`,
+    `Base  : ${baseName}`,
+    `Date  : ${new Date().toISOString()}`,
+    '',
+    `Total de propriétés lues : ${items.length}`,
+    `Écarts détectés          : ${diffs.length} (dont ${conflicts.length} valeurs différentes)`,
+    `Clés critiques protégées : ${protectedCount}`,
+    `Décisions -> Garder Cible : ${keptTarget.length} | Prendre Base : ${usedBase.length} | Manuel : ${custom.length}`,
+    '',
+    '--- DÉTAIL DES ÉCARTS ET DÉCISIONS ---',
+  ];
+
+  for (const item of diffs) {
+    const info = explainPropForHumans(item);
+    const chosen =
+      item.decision === 'keep_target'
+        ? `CIBLE (${item.targetValue ?? 'absent'})`
+        : item.decision === 'use_base'
+          ? `BASE (${item.baseValue ?? 'absent'})`
+          : `MANUEL (${item.customValue ?? ''})`;
+    lines.push(
+      `[${item.partition}] ${item.key} — ${info.humanTitle}`,
+      `   Cible : ${item.targetValue ?? '(absent)'}`,
+      `   Base  : ${item.baseValue ?? '(absent)'}`,
+      `   Choix : ${chosen}`,
+      `   Note  : ${info.humanWhy}`,
+      ''
+    );
+  }
+  return lines.join('\n') + '\n';
+}

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { AlertTriangle, Cpu, Play, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Cpu, Play, ScanSearch, ShieldCheck } from 'lucide-react';
 import { ArtCacheItem, ArtConfig } from '../types/myporter';
 import { buildArtExecutionSummary } from '../engine/artEngine';
 
@@ -8,6 +8,8 @@ interface ArtRegeneratorViewProps {
   config: ArtConfig;
   hasProjects: boolean;
   onUpdateConfig: (patch: Partial<ArtConfig>) => void;
+  onDiagnoseArt: () => void;
+  isDiagnosingArt?: boolean;
   onRunArt: () => void;
   onGoHome: () => void;
 }
@@ -17,6 +19,8 @@ export function ArtRegeneratorView({
   config,
   hasProjects,
   onUpdateConfig,
+  onDiagnoseArt,
+  isDiagnosingArt = false,
   onRunArt,
   onGoHome,
 }: ArtRegeneratorViewProps) {
@@ -59,14 +63,25 @@ export function ArtRegeneratorView({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onRunArt}
-          className="inline-flex items-center justify-center gap-2 self-start sm:self-auto w-fit rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
-        >
-          <Play className="h-4 w-4" />
-          <span>Exécuter art_regenerator</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={onDiagnoseArt}
+            disabled={isDiagnosingArt}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-medium text-[#111827] hover:bg-[#F8F9FB] disabled:opacity-60 whitespace-nowrap shrink-0"
+          >
+            <ScanSearch className="h-4 w-4 text-[#2563EB]" />
+            <span>{isDiagnosingArt ? 'Diagnostic…' : 'Diagnostiquer ART'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onRunArt}
+            className="inline-flex items-center justify-center gap-2 self-start sm:self-auto w-fit rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] whitespace-nowrap shrink-0"
+          >
+            <Play className="h-4 w-4" />
+            <span>Exécuter art_regenerator</span>
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 items-stretch">

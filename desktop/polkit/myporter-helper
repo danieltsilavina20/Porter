@@ -8,7 +8,7 @@ ACTION="${1:-}"
 shift || true
 
 case "$ACTION" in
-  mio-sync|patch-vbmeta|art-regenerator)
+  mio-sync|diag-hal|diag-signer|diag-art|apply-build-prop|patch-vbmeta|art-regenerator)
     exec /usr/bin/python3 /opt/myporter/engine/myporter_engine.py "$ACTION" "$@"
     ;;
   *)

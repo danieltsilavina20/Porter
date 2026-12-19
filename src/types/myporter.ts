@@ -54,7 +54,28 @@ export interface RomProject {
   rawVintfManifest?: string;
   rawVintfMatrix?: string;
   rawMacPermissions: Record<string, string>;
+  buildPropPaths?: Partial<Record<PartitionName, string[]>>;
+  totalPropKeys?: number;
+  loadedApexTargets?: ApexTarget[];
+  loadedArtItems?: ArtCacheItem[];
+  elfSummary?: {
+    checked: number;
+    aligned16k: number;
+    aligned4k: number;
+    pageSize: '16KB' | '4KB' | 'mixed';
+  };
   importedAt: string;
+}
+
+export type OutputMode = 'out' | 'target';
+
+export interface ApplyOutputResult {
+  outputMode: OutputMode;
+  outputDir: string;
+  backupDir?: string | null;
+  writtenFiles: string[];
+  writtenCount: number;
+  appliedAt: string;
 }
 
 export type PropCategory =

@@ -19,6 +19,7 @@ interface HalBlobViewProps {
   hasProjects: boolean;
   onUpdateConfig: (patch: Partial<HalConfig>) => void;
   onScan: () => void;
+  isDiagnosing?: boolean;
   onUpdateIssueStatus: (id: string, status: HalResolutionStatus) => void;
   onPatchAllSafe: () => void;
   onGoHome: () => void;
@@ -39,6 +40,7 @@ export function HalBlobView({
   hasProjects,
   onUpdateConfig,
   onScan,
+  isDiagnosing = false,
   onUpdateIssueStatus,
   onPatchAllSafe,
   onGoHome,
@@ -101,10 +103,11 @@ export function HalBlobView({
           <button
             type="button"
             onClick={onScan}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] bg-white px-4 py-2 text-[13px] font-medium text-[#111827] hover:bg-[#F8F9FB] whitespace-nowrap shrink-0"
+            disabled={isDiagnosing}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] bg-white px-4 py-2 text-[13px] font-medium text-[#111827] hover:bg-[#F8F9FB] disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <ScanSearch className="h-4 w-4 text-[#2563EB]" />
-            <span>Relancer le scan</span>
+            <span>{isDiagnosing ? 'Diagnostic…' : 'Diagnostiquer'}</span>
           </button>
           <button
             type="button"

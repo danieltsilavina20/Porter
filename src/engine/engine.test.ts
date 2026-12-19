@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildPropDiagnosticReport,
   diffBuildProps,
   detectSdkRegression,
+  explainPropForHumans,
   serializeMergedBuildProp,
 } from './propEngine';
 import { compareVintfManifestAndMatrix } from './halEngine';
@@ -136,4 +138,39 @@ test('artEngine safe_clean preserves base profiles and frees incompatible caches
   assert.equal(summary.toCleanCount, 4);
   assert.equal(summary.toKeepCount, 2);
   assert.ok(summary.estimatedFreedMb > 150);
+});
+
+test('propEngine produces accurate plain-French labels and diagnostic report', () => {
+  const items = diffBuildProps(
+    DEMO_TARGET_PROJECT.rawBuildProps,
+    DEMO_BASE_PROJECT.rawBuildProps,
+    {
+      targetPartitions: ['system', 'system_ext', 'product', 'mi_ext'],
+      protectSystemApi: true,
+      preserveTargetFingerprint: true,
+      syncDisplayDensity: true,
+      syncHardwareProps: true,
+    }
+  );
+
+  const dpi = items.find((i) => i.key === 'ro.sf.lcd_density')!;
+  assert.equal(explainPropForHumans(dpi).humanTitle, 'Taille d’affichage (DPI écran)');
+
+  const hwc = items.find((i) => i.key === 'debug.sf.enable_hwc_vds')!;
+  assert.equal(explainPropForHumans(hwc).humanTitle, 'Rendu écran / couleurs / fluidité');
+
+  const soc = items.find((i) => i.key === 'ro.soc.model')!;
+  assert.equal(explainPropForHumans(soc).humanTitle, 'Processeur / carte mère (SoC)');
+
+  const uiVer = items.find((i) => i.key === 'ro.miui.ui.version.name')!;
+  assert.equal(explainPropForHumans(uiVer).humanTitle, 'Version de l’interface ROM');
+
+  const imsLog = items.find((i) => i.key === 'persist.vendor.ims.disableADBLogs')!;
+  assert.equal(explainPropForHumans(imsLog).humanTitle, 'Journaux techniques (logs)');
+
+  const report = buildPropDiagnosticReport(items, 'LUNARIS', 'EVOX');
+  assert.match(report, /RAPPORT MYPORTER/);
+  assert.match(report, /LUNARIS/);
+  assert.match(report, /EVOX/);
+  assert.match(report, /ro\.sf\.lcd_density/);
 });

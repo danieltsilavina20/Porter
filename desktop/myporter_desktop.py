@@ -15,6 +15,7 @@ import mimetypes
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +46,7 @@ try:
     import gi
 
     gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
     try:
         gi.require_version("WebKit2", "4.1")
         WEBKIT_API = "4.1"
@@ -59,7 +61,16 @@ except Exception as exc:  # pragma: no cover - runtime system dependency guard
     )
     sys.exit(1)
 
-ALLOWED_HELPER_ACTIONS = frozenset({"mio-sync", "patch-vbmeta", "art-regenerator"})
+ALLOWED_HELPER_ACTIONS = frozenset({
+    "mio-sync",
+    "diag-hal",
+    "diag-signer",
+    "diag-art",
+    "apply-build-prop",
+    "patch-vbmeta",
+    "art-regenerator",
+})
+ENGINE_PATH = "/opt/myporter/engine/myporter_engine.py"
 HELPER_PATH = "/usr/lib/myporter/myporter-helper"
 PREFERRED_LOCAL_PORT = 49173
 
@@ -168,6 +179,25 @@ BRIDGE_SCRIPT = r"""
         extraArgs: Array.isArray(extraArgs) ? extraArgs : [],
       });
     },
+    runEngine: function(action, projectPath, extraArgs) {
+      return call('runEngine', {
+        action: action,
+        projectPath: projectPath,
+        extraArgs: Array.isArray(extraArgs) ? extraArgs : [],
+      });
+    },
+    applyBuildProp: function(projectPath, files, report, mode, outDir) {
+      return call('applyBuildProp', {
+        projectPath: projectPath,
+        files: files || {},
+        report: typeof report === 'string' ? report : '',
+        mode: mode === 'target' ? 'target' : 'out',
+        outDir: typeof outDir === 'string' ? outDir : '',
+      });
+    },
+    openPath: function(targetPath) {
+      return call('openPath', { path: typeof targetPath === 'string' ? targetPath : '' });
+    },
   };
 })();
 """
@@ -260,10 +290,16 @@ class MyPorterWindow(Gtk.Window):
         self.set_size_request(1024, 680)
         self.set_position(Gtk.WindowPosition.CENTER)
 
-        # Match app canvas color during initial frame
+        # Match app canvas color during initial frame without deprecated GTK API
         bg = Gdk.RGBA()
-        if bg.parse("#F4F5F7"):
-            self.override_background_color(Gtk.StateFlags.NORMAL, bg)
+        try:
+            css = Gtk.CssProvider()
+            css.load_from_data(b"window { background-color: #F4F5F7; }")
+            self.get_style_context().add_provider(
+                css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        except Exception:
+            pass
 
         icon_path = Path("/usr/share/icons/hicolor/scalable/apps/myporter.svg")
         if icon_path.is_file():
@@ -389,9 +425,31 @@ class MyPorterWindow(Gtk.Window):
         if method == "pickDirectory":
             self._handle_pick_directory(call_id, payload)
         elif method == "runPrivileged":
-            self._handle_run_privileged(call_id, payload)
+            self._handle_run_engine(call_id, payload, force_pkexec=True)
+        elif method == "runEngine":
+            self._handle_run_engine(call_id, payload, force_pkexec=False)
+        elif method == "applyBuildProp":
+            self._handle_apply_build_prop(call_id, payload)
+        elif method == "openPath":
+            self._handle_open_path(call_id, payload)
         else:
             self._resolve_js(call_id, False, f"Méthode inconnue : {method}")
+
+    def _handle_open_path(self, call_id: int, payload: dict) -> None:
+        target = payload.get("path")
+        if not isinstance(target, str) or not os.path.isabs(target) or not os.path.exists(target):
+            self._resolve_js(call_id, False, "Dossier introuvable.")
+            return
+        try:
+            subprocess.Popen(
+                ["xdg-open", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._resolve_js(call_id, True, True)
+        except Exception as exc:
+            self._resolve_js(call_id, False, str(exc))
 
     def _handle_pick_directory(self, call_id: int, payload: dict) -> None:
         title = payload.get("title") or "Sélectionner un projet MIO Kitchen"
@@ -412,13 +470,64 @@ class MyPorterWindow(Gtk.Window):
         dialog.destroy()
         self._resolve_js(call_id, True, selected)
 
-    def _handle_run_privileged(self, call_id: int, payload: dict) -> None:
+    def _handle_apply_build_prop(self, call_id: int, payload: dict) -> None:
+        project_path = payload.get("projectPath")
+        files_map = payload.get("files") or {}
+        report = payload.get("report") or ""
+        mode = "target" if payload.get("mode") == "target" else "out"
+        out_dir = payload.get("outDir") or ""
+
+        if not isinstance(project_path, str) or not os.path.isabs(project_path):
+            self._resolve_js(call_id, False, "Chemin absolu du projet cible requis.")
+            return
+
+        def worker() -> None:
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".json", encoding="utf-8", delete=False
+                ) as tf:
+                    json.dump({"files": files_map, "report": report}, tf, ensure_ascii=False)
+                    tmp_path = tf.name
+                os.chmod(tmp_path, 0o644)
+                extra = ["--payload", tmp_path, "--mode", mode]
+                if out_dir and os.path.isabs(out_dir):
+                    extra.extend(["--out-dir", out_dir])
+
+                direct_cmd = [sys.executable, ENGINE_PATH, "apply-build-prop", "--project", project_path, *extra]
+                proc = subprocess.run(direct_cmd, capture_output=True, text=True, timeout=180, check=False)
+                if proc.returncode != 0 and ("PermissionError" in (proc.stderr or "") or "Permission denied" in (proc.stderr or "")):
+                    pk_cmd = ["pkexec", HELPER_PATH, "apply-build-prop", "--project", project_path, *extra]
+                    proc = subprocess.run(pk_cmd, capture_output=True, text=True, timeout=180, check=False)
+
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or "").strip() or f"Code de sortie {proc.returncode}"
+                    GLib.idle_add(self._resolve_js, call_id, False, err_msg)
+                else:
+                    GLib.idle_add(
+                        self._resolve_js,
+                        call_id,
+                        True,
+                        {"stdout": proc.stdout, "stderr": proc.stderr},
+                    )
+            except Exception as exc:
+                GLib.idle_add(self._resolve_js, call_id, False, str(exc))
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_run_engine(self, call_id: int, payload: dict, force_pkexec: bool = False) -> None:
         action = payload.get("action")
         project_path = payload.get("projectPath")
         extra_args = payload.get("extraArgs")
 
         if action not in ALLOWED_HELPER_ACTIONS:
-            self._resolve_js(call_id, False, f"Action privilégiée refusée : {action}")
+            self._resolve_js(call_id, False, f"Action refusée : {action}")
             return
         if not isinstance(project_path, str) or not os.path.isabs(project_path):
             self._resolve_js(
@@ -427,12 +536,35 @@ class MyPorterWindow(Gtk.Window):
             return
 
         safe_args = [a for a in (extra_args or []) if isinstance(a, str)]
-        cmd = ["pkexec", HELPER_PATH, action, "--project", project_path, *safe_args]
+        direct_cmd = [sys.executable, ENGINE_PATH, action, "--project", project_path, *safe_args]
+        pk_cmd = ["pkexec", HELPER_PATH, action, "--project", project_path, *safe_args]
 
         def worker() -> None:
             try:
+                if not force_pkexec and os.path.isfile(ENGINE_PATH):
+                    proc = subprocess.run(
+                        direct_cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=1800,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        GLib.idle_add(
+                            self._resolve_js,
+                            call_id,
+                            True,
+                            {"stdout": proc.stdout, "stderr": proc.stderr},
+                        )
+                        return
+                    stderr_low = (proc.stderr or "").lower()
+                    if "permissionerror" not in stderr_low and "permission denied" not in stderr_low:
+                        err_msg = (proc.stderr or "").strip() or f"Code de sortie {proc.returncode}"
+                        GLib.idle_add(self._resolve_js, call_id, False, err_msg)
+                        return
+
                 proc = subprocess.run(
-                    cmd,
+                    pk_cmd,
                     capture_output=True,
                     text=True,
                     timeout=1800,

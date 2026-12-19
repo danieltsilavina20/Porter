@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   KeyRound,
+  ScanSearch,
   ShieldAlert,
   Upload,
 } from 'lucide-react';
@@ -39,6 +40,8 @@ interface AtomicSignerViewProps {
   ) => void;
   onToggleApexAction: (id: string) => void;
   onUpdateConfig: (patch: Partial<SignerConfig>) => void;
+  onDiagnoseKeys: () => void;
+  isDiagnosingKeys?: boolean;
   onRunAtomicSign: () => void;
   onLog: (level: 'info' | 'ok' | 'warn' | 'error', module: string, message: string) => void;
 }
@@ -58,6 +61,8 @@ export function AtomicSignerView({
   onUpdateClusterResolution,
   onToggleApexAction,
   onUpdateConfig,
+  onDiagnoseKeys,
+  isDiagnosingKeys = false,
   onRunAtomicSign,
   onLog,
 }: AtomicSignerViewProps) {
@@ -125,15 +130,29 @@ export function AtomicSignerView({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onRunAtomicSign}
-          disabled={!keystore || sharedUidConflicts.length > 0}
-          className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] disabled:bg-[#93C5FD] whitespace-nowrap shrink-0"
-        >
-          <KeyRound className="h-4 w-4" />
-          <span>Exécuter Atomic Sign</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('clusters');
+              onDiagnoseKeys();
+            }}
+            disabled={isDiagnosingKeys || !targetProject}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-medium text-[#111827] hover:bg-[#F8F9FB] disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <ScanSearch className="h-4 w-4 text-[#2563EB]" />
+            <span>{isDiagnosingKeys ? 'Scan des clés…' : 'Diagnostiquer les clés'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onRunAtomicSign}
+            disabled={!keystore || sharedUidConflicts.length > 0}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#1D4ED8] disabled:bg-[#93C5FD] whitespace-nowrap shrink-0"
+          >
+            <KeyRound className="h-4 w-4" />
+            <span>Exécuter Atomic Sign</span>
+          </button>
+        </div>
       </div>
 
       {sharedUidConflicts.length > 0 && (
@@ -343,7 +362,10 @@ export function AtomicSignerView({
                   <div>
                     <div className="flex flex-wrap items-center gap-2 text-[13px]">
                       <span className="font-mono font-semibold text-[#111827]">
-                        {cluster.mappedKeyRole}
+                        Clé {cluster.mappedKeyRole}
+                      </span>
+                      <span className="text-[11.5px] font-mono text-[#2563EB]">
+                        SHA-256 : {formatShortHex(cluster.certFingerprint)}
                       </span>
                       {cluster.sharedUserId && (
                         <>
@@ -356,8 +378,8 @@ export function AtomicSignerView({
                       <span aria-hidden="true" className="text-[#D1D5DB]">
                         ·
                       </span>
-                      <span className="text-[#6B7280] font-mono tabular-nums">
-                        {cluster.packages.length} paquet(s)
+                      <span className="text-[#111827] font-medium tabular-nums">
+                        {cluster.packages.length} app(s) à re-signer ensemble
                       </span>
                       <span aria-hidden="true" className="text-[#D1D5DB]">
                         ·
@@ -366,8 +388,9 @@ export function AtomicSignerView({
                         {cluster.partitions.join(', ')}
                       </span>
                     </div>
-                    <p className="mt-1 text-[12px] font-mono text-[#6B7280]">
-                      {cluster.packages.join(', ')}
+                    <p className="mt-1 text-[12px] font-mono text-[#6B7280] break-all">
+                      {cluster.packages.slice(0, 12).join(', ')}
+                      {cluster.packages.length > 12 ? ` … (+${cluster.packages.length - 12} autres)` : ''}
                     </p>
                   </div>
 
