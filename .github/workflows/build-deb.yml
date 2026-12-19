@@ -16,7 +16,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Setup Java 17 (for jlink minimal offline JRE)
         uses: actions/setup-java@v4
@@ -25,7 +24,12 @@ jobs:
           java-version: 17
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Run unit tests (core porting engine)
         run: npx --yes tsx --test src/engine/engine.test.ts
@@ -44,10 +48,13 @@ jobs:
             --output offline-tools/jre
           # Copy system Linux utilities required for offline ELF & filesystem checks
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends erofs-utils e2fsprogs openssl binutils
+          sudo apt-get install -y --no-install-recommends erofs-utils e2fsprogs openssl binutils unzip curl
           cp "$(command -v openssl)" offline-tools/openssl
           cp "$(command -v readelf)" offline-tools/readelf
-          cp "$(command -v mkfs.erofs)" offline-tools/mkfs.erofs || true
+          if command -v mkfs.erofs >/dev/null 2>&1; then
+            cp "$(command -v mkfs.erofs)" offline-tools/mkfs.erofs
+            chmod +x offline-tools/mkfs.erofs
+          fi
           chmod +x offline-tools/openssl offline-tools/readelf
           # Fetch AOSP avbtool.py directly from upstream during CI build
           curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
@@ -58,17 +65,40 @@ jobs:
             "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
           unzip -q /tmp/cmdline-tools.zip -d /tmp/android-sdk
           mkdir -p /tmp/android-sdk/cmdline-tools/latest
-          mv /tmp/android-sdk/cmdline-tools/bin /tmp/android-sdk/cmdline-tools/lib /tmp/android-sdk/cmdline-tools/NOTICE.txt /tmp/android-sdk/cmdline-tools/source.properties /tmp/android-sdk/cmdline-tools/latest/ || true
-          yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk "build-tools;35.0.0" > /dev/null
+          mv /tmp/android-sdk/cmdline-tools/bin \
+            /tmp/android-sdk/cmdline-tools/lib \
+            /tmp/android-sdk/cmdline-tools/NOTICE.txt \
+            /tmp/android-sdk/cmdline-tools/source.properties \
+            /tmp/android-sdk/cmdline-tools/latest/ || true
+          # Disable pipefail for `yes | sdkmanager` to avoid SIGPIPE (exit 141)
+          set +o pipefail
+          yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager \
+            --sdk_root=/tmp/android-sdk "build-tools;35.0.0" > /dev/null
+          set -o pipefail
           cp /tmp/android-sdk/build-tools/35.0.0/zipalign offline-tools/zipalign
           cp /tmp/android-sdk/build-tools/35.0.0/lib/apksigner.jar offline-tools/apksigner.jar
           chmod +x offline-tools/zipalign
           sha256sum offline-tools/avbtool.py offline-tools/zipalign offline-tools/apksigner.jar > offline-tools/SHA256SUMS.txt
 
+      - name: Ensure helper scripts are executable
+        run: |
+          chmod +x desktop/polkit/myporter-helper desktop/polkit/postinst.sh engine/myporter_engine.py
+
+      - name: Install Electron & electron-builder (CI only)
+        run: |
+          npm install --no-save --no-audit --no-fund electron@^35.0.0 electron-builder@^26.0.0
+
       - name: Package Ubuntu .deb via electron-builder
         run: |
-          npx --yes electron-builder --config desktop/electron-builder.yml \
-            -c.extraMetadata.main=desktop/main.cjs \
+          ELECTRON_VER="$(node -p "require('./node_modules/electron/package.json').version")"
+          echo "Packaging MyPorter with Electron ${ELECTRON_VER}"
+          npx electron-builder --config desktop/electron-builder.yml \
+            -c.electronVersion="${ELECTRON_VER}" \
+            -c.extraMetadata.name="myporter" \
+            -c.extraMetadata.version="1.0.0" \
+            -c.extraMetadata.main="desktop/main.cjs" \
+            -c.extraMetadata.author="MyPorter <contact@myporter.local>" \
+            -c.extraMetadata.description="Outil desktop Ubuntu 100 % hors-ligne pour le portage chirurgical de custom ROMs Android 12 à 17." \
             --linux deb --publish never
 
       - name: Upload .deb artifact

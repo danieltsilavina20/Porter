@@ -15,6 +15,7 @@ extraResources:
   - from: desktop/polkit
     to: polkit
 linux:
+  executableName: myporter
   target:
     - deb
   category: Development
@@ -26,12 +27,12 @@ linux:
     et la gestion des caches ART.
   depends:
     - python3
-    - policykit-1
+    - pkexec | policykit-1
     - libnotify4
     - libnss3
     - libxss1
     - libxtst6
-    - libatspi2.0-0
+    - libatspi2.0-0t64 | libatspi2.0-0
 deb:
   afterInstall: desktop/polkit/postinst.sh
   packageCategory: devel
