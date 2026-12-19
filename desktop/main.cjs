@@ -10,6 +10,10 @@ const ALLOWED_HELPER_ACTIONS = new Set([
   'patch-mac',
 ]);
 
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('disable-dev-shm-usage');
+}
+
 function createMainWindow() {
   const win = new BrowserWindow({
     width: 1440,
@@ -25,6 +29,13 @@ function createMainWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  win.webContents.on('did-fail-load', (_event, code, desc, url) => {
+    console.error(`[MyPorter] did-fail-load (${code}): ${desc} @ ${url}`);
+  });
+  win.webContents.on('render-process-gone', (_event, details) => {
+    console.error(`[MyPorter] render-process-gone: ${details.reason} (exit ${details.exitCode})`);
   });
 
   if (process.env.VITE_DEV_SERVER_URL) {
