@@ -30,7 +30,7 @@ test('buildTargetRadar detects all 4 raphael partitions including system_dlkm, b
   assert.equal(radar.isSpoofedFingerprint, true);
   assert.equal(radar.detectedSocHint, 'sm8150');
   assert.deepEqual(radar.partitionsPresent, ['system', 'product', 'system_ext', 'system_dlkm']);
-  assert.deepEqual(radar.missingAuditPartitions, ['vendor', 'vendor_dlkm', 'odm']);
+  assert.deepEqual(radar.missingAuditPartitions, ['vendor', 'vendor_dlkm', 'odm', 'odm_dlkm']);
   // 23 from system/product/system_ext + 5 from system_dlkm (brand, device, manufacturer, model, name) = 28
   assert.equal(radar.identityHitsCount, 28);
   assert.ok(radar.setupWizardKeysCount >= 20);

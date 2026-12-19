@@ -510,81 +510,99 @@ def _parse_build_prop_text(text: str) -> Dict[str, str]:
     return props
 
 
-_NESTED_PARTITION_PROPS: Dict[str, List[str]] = {
-    "system_dlkm": [
-        "system/system_dlkm/etc/build.prop",
-        "system/system_dlkm/build.prop",
-        "system/system/system_dlkm/etc/build.prop",
-        "system/system/system_dlkm/build.prop",
-        "vendor/system_dlkm/etc/build.prop",
-        "system_dlkm/system_dlkm/etc/build.prop",
-    ],
-    "vendor_dlkm": [
-        "vendor/vendor_dlkm/etc/build.prop",
-        "vendor/vendor_dlkm/build.prop",
-        "system/vendor_dlkm/etc/build.prop",
-        "system/vendor_dlkm/build.prop",
-        "system/system/vendor_dlkm/etc/build.prop",
-        "odm/vendor_dlkm/etc/build.prop",
-    ],
-    "odm": [
-        "vendor/odm/etc/build.prop",
-        "vendor/odm/build.prop",
-        "system/odm/etc/build.prop",
-    ],
-    "product": [
-        "system/product/etc/build.prop",
-        "system/product/build.prop",
-        "system/system/product/etc/build.prop",
-    ],
-    "system_ext": [
-        "system/system_ext/etc/build.prop",
-        "system/system_ext/build.prop",
-        "system/system/system_ext/etc/build.prop",
-    ],
-    "mi_ext": [
-        "system/mi_ext/etc/build.prop",
-        "system/mi_ext/build.prop",
-    ],
-}
+_PROP_FILENAMES = {"build.prop", "default.prop", "prop.default"}
+_SCAN_SKIP_DIRS = {".myporter-backups", ".git", "__pycache__", "node_modules", "lost+found"}
+_ALL_ANDROID_PARTITIONS = (
+    "system",
+    "system_ext",
+    "product",
+    "system_dlkm",
+    "odm",
+    "odm_dlkm",
+    "vendor",
+    "vendor_dlkm",
+    "mi_ext",
+)
+
+
+def _classify_prop_file(rel_path: str, content: str) -> str:
+    """Classify a discovered prop file by explicit ro.product.<part>./ro.<part>.build. keys first,
+    then by deepest matching folder segment (so system/system_dlkm/etc/build.prop -> system_dlkm)."""
+    # 1) Content-first classification (most specific names checked before 'system'/'vendor'/'odm')
+    content_checks = (
+        ("system_dlkm", r"(?:^|\n)\s*ro\.(?:product\.system_dlkm|system_dlkm\.build)\."),
+        ("vendor_dlkm", r"(?:^|\n)\s*ro\.(?:product\.vendor_dlkm|vendor_dlkm\.build)\."),
+        ("odm_dlkm", r"(?:^|\n)\s*ro\.(?:product\.odm_dlkm|odm_dlkm\.build)\."),
+        ("system_ext", r"(?:^|\n)\s*ro\.(?:product\.system_ext|system_ext\.build)\."),
+        ("mi_ext", r"(?:^|\n)\s*ro\.(?:product\.mi_ext|mi_ext\.build)\."),
+        ("product", r"(?:^|\n)\s*ro\.(?:product\.product|product\.build)\."),
+        ("vendor", r"(?:^|\n)\s*ro\.(?:product\.vendor|vendor\.build)\."),
+        ("odm", r"(?:^|\n)\s*ro\.(?:product\.odm|odm\.build)\."),
+        ("system", r"(?:^|\n)\s*ro\.(?:product\.system|system\.build)\."),
+    )
+    for part, pattern in content_checks:
+        if re.search(pattern, content):
+            return part
+
+    # 2) Fallback: deepest folder segment matching a known partition (handles nested SAR/merged trees)
+    parts_low = [seg.lower() for seg in Path(rel_path).parts[:-1]]
+    for seg in reversed(parts_low):
+        if seg in ("system_dlkm", "vendor_dlkm", "odm_dlkm", "system_ext", "mi_ext", "product", "vendor", "odm"):
+            return seg
+        if seg in ("system", "system_root"):
+            return "system"
+    return "system"
+
+
+def _discover_all_build_props(project_dir: Path) -> Dict[str, List[Path]]:
+    """Deep recursive walk across EVERY folder & subfolder of project_dir (followlinks=False)
+    to find ALL build.prop / default.prop / prop.default files at any depth."""
+    grouped: Dict[str, List[Path]] = {}
+    seen_real = set()
+    root_resolved = project_dir.resolve()
+
+    for dirpath, dirnames, filenames in os.walk(project_dir, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(project_dir)
+        is_root = str(rel_dir) == "."
+        # Prune backup/git/output directories only — search EVERY Android subfolder deeply
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _SCAN_SKIP_DIRS
+            and not (is_root and (d == "config" or d.startswith("OUT_")))
+        )
+        for fname in sorted(filenames):
+            if fname.lower() not in _PROP_FILENAMES:
+                continue
+            cand = Path(dirpath) / fname
+            if not cand.is_file():
+                continue
+            try:
+                rp = ensure_confined_path(root_resolved, cand)
+            except (ValueError, OSError):
+                continue
+            if rp in seen_real:
+                continue
+            try:
+                content = _safe_read_text(rp, 1024 * 1024)
+            except OSError:
+                continue
+            if not content.strip():
+                continue
+            # Ignore empty stubs that contain no key=value properties at all
+            if not _parse_build_prop_text(content):
+                continue
+            seen_real.add(rp)
+            rel_str = str(cand.relative_to(project_dir))
+            part = _classify_prop_file(rel_str, content)
+            grouped.setdefault(part, []).append(cand)
+
+    return grouped
 
 
 def _find_partition_build_props(project_dir: Path, partition: str) -> List[Path]:
-    """Find real build.prop files in top-level AND nested SAR/merged MIO Kitchen layouts."""
-    found: List[Path] = []
-    seen = set()
-
-    def _add(p: Path) -> None:
-        if p.is_file():
-            rp = p.resolve()
-            if rp not in seen:
-                seen.add(rp)
-                found.append(p)
-
-    part_dir = project_dir / partition
-    if part_dir.is_dir():
-        for c in (
-            part_dir / "build.prop",
-            part_dir / "etc" / "build.prop",
-            part_dir / partition / "build.prop",
-            part_dir / partition / "etc" / "build.prop",
-            part_dir / "default.prop",
-            part_dir / "etc" / "prop.default",
-        ):
-            _add(c)
-
-    # Also inspect nested SAR / merged locations (e.g. system/system_dlkm/etc/build.prop)
-    for rel in _NESTED_PARTITION_PROPS.get(partition, []):
-        _add(project_dir / rel)
-
-    if not found and part_dir.is_dir():
-        # Bounded fallback scan inside partition (max depth 3), excluding known nested sub-partitions
-        skip_names = {"system_dlkm", "vendor_dlkm", "product", "system_ext", "odm", "mi_ext"} - {partition}
-        for p in sorted(part_dir.glob("*/build.prop")) + sorted(part_dir.glob("*/*/build.prop")):
-            if any(part_name in skip_names for part_name in p.relative_to(part_dir).parts):
-                continue
-            _add(p)
-    return found
+    """Find ALL build.prop files belonging to a partition anywhere under project_dir."""
+    return _discover_all_build_props(project_dir).get(partition, [])
 
 
 def _merge_prop_files(paths: List[Path]) -> str:
@@ -797,20 +815,11 @@ def mio_sync(project_dir: Path) -> Dict:
         if config_dir.is_dir()
         else []
     )
+    discovered_props = _discover_all_build_props(project_dir)
     partitions = [
         name
-        for name in (
-            "system",
-            "system_ext",
-            "product",
-            "system_dlkm",
-            "odm",
-            "vendor",
-            "vendor_dlkm",
-            "mi_ext",
-            "boot",
-        )
-        if (project_dir / name).is_dir() or (name != "boot" and bool(_find_partition_build_props(project_dir, name)))
+        for name in (*_ALL_ANDROID_PARTITIONS, "boot")
+        if (project_dir / name).is_dir() or name in discovered_props
     ]
 
     raw_build_props: Dict[str, str] = {}
@@ -820,7 +829,7 @@ def mio_sync(project_dir: Path) -> Dict:
 
     for part in partitions:
         part_dir = project_dir / part
-        prop_files = _find_partition_build_props(project_dir, part)
+        prop_files = discovered_props.get(part, [])
         if prop_files:
             merged_txt = _merge_prop_files(prop_files)
             raw_build_props[part] = merged_txt
@@ -2009,19 +2018,12 @@ def apply_build_prop(
     rel_backups: List[str] = []
     pending_writes: List[Tuple[Path, str]] = []
 
+    discovered_props = _discover_all_build_props(project_dir)
+
     for part in all_parts:
-        if part not in (
-            "system",
-            "system_ext",
-            "product",
-            "system_dlkm",
-            "vendor",
-            "vendor_dlkm",
-            "odm",
-            "mi_ext",
-        ):
+        if part not in _ALL_ANDROID_PARTITIONS:
             continue
-        existing_files = _find_partition_build_props(project_dir, part)
+        existing_files = discovered_props.get(part, [])
         reps = replacements_by_part.get(part) or {}
         adds = additions_by_part.get(part) or {}
 

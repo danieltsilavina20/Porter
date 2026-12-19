@@ -127,6 +127,7 @@ export function SourcesView({
     vendor: 'vendor',
     vendor_dlkm: 'vendor_dlkm',
     odm: 'odm',
+    odm_dlkm: 'odm_dlkm',
   };
 
   const hasResidualIdentity =
@@ -262,12 +263,17 @@ export function SourcesView({
                     if (!c && !m) return null;
                     const isMismatch =
                       c && c.toLowerCase() !== profile.codename.toLowerCase();
+                    const foundPath = target.buildPropPaths[p];
                     return (
-                      <div
-                        key={p}
-                        className={isMismatch ? 'text-[#B45309] font-medium' : 'text-[#111827]'}
-                      >
-                        {p}: {m ?? '?'} · {c ?? '?'}
+                      <div key={p}>
+                        <div className={isMismatch ? 'text-[#B45309] font-medium' : 'text-[#111827]'}>
+                          {p}: {m ?? '?'} · {c ?? '?'}
+                        </div>
+                        {foundPath && (
+                          <div className="text-[10.5px] text-[#9CA3AF] font-normal break-all">
+                            {foundPath}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

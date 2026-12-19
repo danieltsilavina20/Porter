@@ -6,7 +6,8 @@ export type PartitionName =
   | 'mi_ext'
   | 'vendor'
   | 'vendor_dlkm'
-  | 'odm';
+  | 'odm'
+  | 'odm_dlkm';
 
 export type TargetPartitionName = PartitionName;
 

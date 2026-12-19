@@ -193,6 +193,7 @@ export function SurgicalPlanView({
             <option value="vendor">vendor</option>
             <option value="vendor_dlkm">vendor_dlkm</option>
             <option value="odm">odm</option>
+            <option value="odm_dlkm">odm_dlkm</option>
           </select>
         </div>
       </div>

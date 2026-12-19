@@ -51,6 +51,9 @@ function detectPartitionFromFilename(name: string): PartitionName | null {
   if (low.includes('vendor_dlkm') || low.includes('vendordklm') || low.includes('vendordlkm')) {
     return 'vendor_dlkm';
   }
+  if (low.includes('odm_dlkm') || low.includes('odmdklm') || low.includes('odmdlkm')) {
+    return 'odm_dlkm';
+  }
   if (low.includes('system_ext') || low.includes('systemext')) return 'system_ext';
   if (low.includes('mi_ext') || low.includes('miext')) return 'mi_ext';
   if (low.includes('product')) return 'product';
@@ -65,12 +68,25 @@ function detectPartitionFromFilename(name: string): PartitionName | null {
 function detectPartitionSmart(fileName: string, content: string): PartitionName {
   if (/ro\.product\.system_dlkm\./.test(content)) return 'system_dlkm';
   if (/ro\.product\.vendor_dlkm\./.test(content)) return 'vendor_dlkm';
+  if (/ro\.product\.odm_dlkm\./.test(content)) return 'odm_dlkm';
   if (/ro\.product\.system_ext\./.test(content)) return 'system_ext';
   if (/ro\.product\.product\./.test(content)) return 'product';
   if (/ro\.product\.vendor\./.test(content)) return 'vendor';
   if (/ro\.product\.odm\./.test(content)) return 'odm';
   if (/ro\.product\.system\./.test(content)) return 'system';
   return detectPartitionFromFilename(fileName) ?? 'system';
+}
+
+function normalizeBuildPropPaths(
+  raw?: Partial<Record<TargetPartitionName, string | string[]>>
+): Partial<Record<TargetPartitionName, string>> {
+  const out: Partial<Record<TargetPartitionName, string>> = {};
+  if (!raw) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) out[k as TargetPartitionName] = v.join(', ');
+    else if (typeof v === 'string') out[k as TargetPartitionName] = v;
+  }
+  return out;
 }
 
 export function App() {
@@ -155,7 +171,7 @@ export function App() {
         projectName?: string;
         projectPath?: string;
         rawBuildProps?: Partial<Record<TargetPartitionName, string>>;
-        buildPropPaths?: Partial<Record<TargetPartitionName, string>>;
+        buildPropPaths?: Partial<Record<TargetPartitionName, string | string[]>>;
         overlayApks?: string[];
       };
       setTarget({
@@ -164,7 +180,7 @@ export function App() {
         path: parsed.projectPath || dir,
         sourceType: 'mio-kitchen',
         rawBuildProps: parsed.rawBuildProps ?? {},
-        buildPropPaths: parsed.buildPropPaths ?? {},
+        buildPropPaths: normalizeBuildPropPaths(parsed.buildPropPaths),
         overlayApks: parsed.overlayApks ?? [],
         importedAt: new Date().toISOString(),
       });
@@ -219,7 +235,7 @@ export function App() {
         projectName?: string;
         projectPath?: string;
         rawBuildProps?: Partial<Record<PartitionName, string>>;
-        buildPropPaths?: Partial<Record<PartitionName, string>>;
+        buildPropPaths?: Partial<Record<PartitionName, string | string[]>>;
       };
       setBaseRom({
         id: `base-${Date.now()}`,
@@ -227,7 +243,7 @@ export function App() {
         path: parsed.projectPath || dir,
         sourceType: 'mio-kitchen',
         rawBuildProps: parsed.rawBuildProps ?? {},
-        buildPropPaths: parsed.buildPropPaths ?? {},
+        buildPropPaths: normalizeBuildPropPaths(parsed.buildPropPaths),
         importedAt: new Date().toISOString(),
       });
       notify(`ROM de base chargée : ${parsed.projectName || dir}`);

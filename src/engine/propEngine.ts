@@ -19,6 +19,7 @@ export const TARGET_PARTITIONS: TargetPartitionName[] = [
   'vendor',
   'vendor_dlkm',
   'odm',
+  'odm_dlkm',
 ];
 
 const AUDIT_OVERRIDE_PARTITIONS: TargetPartitionName[] = [
@@ -26,6 +27,7 @@ const AUDIT_OVERRIDE_PARTITIONS: TargetPartitionName[] = [
   'vendor',
   'vendor_dlkm',
   'odm',
+  'odm_dlkm',
 ];
 
 export interface ParsedPropLine {
@@ -71,16 +73,16 @@ export function parseBuildPropMap(content: string): Record<string, string> {
 }
 
 const IDENTITY_DEVICE_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.device$|^ro\.build\.product$|^ro\.(lineage|lunaris|crdroid|evolution|pixel|aospa|derp|cherish|arrow|spark|rising|project|havoc|corvus|matrixx|superior|alphadroid|bliss)\.device$/i;
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.device$|^ro\.build\.product$|^ro\.(lineage|lunaris|crdroid|evolution|pixel|aospa|derp|cherish|arrow|spark|rising|project|havoc|corvus|matrixx|superior|alphadroid|bliss)\.device$/i;
 
 const IDENTITY_MODEL_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.(model|marketname)$/i;
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.(model|marketname)$/i;
 
 const IDENTITY_NAME_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.name$/i;
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.name$/i;
 
 const IDENTITY_BRAND_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.(brand|manufacturer)$/i;
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.(brand|manufacturer)$/i;
 
 const IDENTITY_FLAVOR_REGEX = /^ro\.build\.flavor$/i;
 const IDENTITY_DESC_REGEX = /^ro\.build\.description$/i;
@@ -88,7 +90,7 @@ const IDENTITY_DESC_REGEX = /^ro\.build\.description$/i;
 const PROTECTED_SETUP_WIZARD_REGEX = /^(ro\.setupwizard\.|setupwizard\.)/i;
 
 const PROTECTED_BOOT_REGEX =
-  /^ro\.(system|product|system_ext|system_dlkm|vendor|vendor_dlkm|odm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package|maintainer)|^ro\.(lineage|crdroid|evolution)\.build/i;
+  /^ro\.(system|product|system_ext|system_dlkm|vendor|vendor_dlkm|odm|odm_dlkm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package|maintainer)|^ro\.(lineage|crdroid|evolution)\.build/i;
 
 const HARDWARE_CAUTION_REGEX =
   /^ro\.netflix\.bsp_rev$|^ro\.bpf\.kver_override$|^ro\.sf\.lcd_density$|^persist\.sys\.hbmservice_file$|^persist\.sys\.udfps\.|^persist\.vendor\.audio|^audio\.offload\.|^vendor\.camera\.|^camera\.disable_zsl_mode$|^persist\.vendor\.camera\.|^persist\.vendor\.cne\.|^persist\.vendor\.dpm\.|^persist\.vendor\.color\.|^persist\.vendor\.ssr\.|^ro\.vendor\.qti\.|^debug\.gralloc\.|^debug\.sf\.|^ro\.surface_flinger\.uclamp|^persist\.data\.|^persist\.rmnet\.|^persist\.dbg\.(volte|vt|wfc)_avail_ovr$|^ro\.hardware\.|^ro\.soc\.|^ro\.board\.platform$|^ro\.chipname$/i;
@@ -260,6 +262,7 @@ function lookupBaseRomValue(
     'vendor',
     'vendor_dlkm',
     'odm',
+    'odm_dlkm',
     'mi_ext',
   ];
   for (const p of order) {
