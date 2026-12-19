@@ -1,0 +1,27 @@
+=== RAPPORT MYPORTER — BUILD.PROP CHIRURGICAL ===
+ROM Cible     : LUNARIS (tucana / Mi Note 10)
+Android / SDK : 16 (SDK 36.1)
+Partitions    : system, product, system_ext, vendor, odm
+Appareil Base : Xiaomi Mi Note 10 (tucana)
+Source Base   : Profil intégré (LineageOS Device Tree) — https://github.com/LineageOS/android_device_xiaomi_tucana
+Format        : 100 % original préservé (aucun commentaire ajouté, aucun réordonnancement)
+
+--- IDENTITÉS RÉSIDUELLES DÉTECTÉES ---
+  [system] Mi Note 10 (tucana)
+  [product] Mi Note 10 (tucana)
+  [system_ext] Mi Note 10 (tucana)
+  [vendor] Mi 9T (davinci)
+  [odm] Mi 9T (davinci)
+
+À vérifier si « Mi 9T » persiste : partitions absentes de l'analyse (system_dlkm, vendor_dlkm).
+APK d'overlay repérés dans la cible : product/overlay/AOSPSettingsProvider__aosp_raphael__auto_generated_rro_product.apk, product/overlay/GlanceableHubSettingsConfigOverlay.apk, product/overlay/GlanceableHubSettingsConfigOverlay2022.apk, product/overlay/GoogleSettingsOverlay.apk, product/overlay/LunarisMonet__aosp_raphael__auto_generated_rro_product.apk, product/overlay/SettingsOverlayPixelThemePicker.apk, product/overlay/SettingsOverlayThemePicker.apk, product/overlay/SettingsOverlay_GMS.apk, product/overlay/SettingsPixelSounds.apk, product/overlay/SettingsProviderOverlayGMS.apk, product/overlay/SettingsProviderOverlay_GMS.apk, product/overlay/SettingsProvider__aosp_raphael__auto_generated_rro_product.apk, product/overlay/Settings__aosp_raphael__auto_generated_rro_product.apk, product/overlay/framework-resOverlay_GMS.apk, product/overlay/framework-res__aosp_raphael__auto_generated_rro_product.apk, vendor/overlay/AOSPSettingsProvider__aosp_davinci__auto_generated_rro_vendor.apk, vendor/overlay/DavinciCNSettingsProviderOverlay.apk, vendor/overlay/DavinciINSettingsProviderOverlay.apk, vendor/overlay/SettingsProvider__aosp_davinci__auto_generated_rro_vendor.apk, vendor/overlay/Settings__aosp_davinci__auto_generated_rro_vendor.apk, vendor/overlay/framework-res__aosp_davinci__auto_generated_rro_vendor.apk
+
+Clés protégées (verrouillées, anti-crash Setup Wizard) : 220
+Modifications actives : 6
+
+  [vendor · L7] ro.product.vendor.device: davinci  ->  tucana
+  [vendor · L9] ro.product.vendor.model: Mi 9T  ->  Mi Note 10
+  [vendor · L10] ro.product.vendor.name: davinci  ->  tucana
+  [odm · L7] ro.product.odm.device: davinci  ->  tucana
+  [odm · L9] ro.product.odm.model: Mi 9T  ->  Mi Note 10
+  [odm · L10] ro.product.odm.name: davinci  ->  tucana

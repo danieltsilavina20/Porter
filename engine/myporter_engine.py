@@ -510,36 +510,87 @@ def _parse_build_prop_text(text: str) -> Dict[str, str]:
     return props
 
 
+_NESTED_PARTITION_PROPS: Dict[str, List[str]] = {
+    "system_dlkm": [
+        "system/system_dlkm/etc/build.prop",
+        "system/system_dlkm/build.prop",
+        "system/system/system_dlkm/etc/build.prop",
+        "system/system/system_dlkm/build.prop",
+        "vendor/system_dlkm/etc/build.prop",
+        "system_dlkm/system_dlkm/etc/build.prop",
+    ],
+    "vendor_dlkm": [
+        "vendor/vendor_dlkm/etc/build.prop",
+        "vendor/vendor_dlkm/build.prop",
+        "system/vendor_dlkm/etc/build.prop",
+        "system/vendor_dlkm/build.prop",
+        "system/system/vendor_dlkm/etc/build.prop",
+        "odm/vendor_dlkm/etc/build.prop",
+    ],
+    "odm": [
+        "vendor/odm/etc/build.prop",
+        "vendor/odm/build.prop",
+        "system/odm/etc/build.prop",
+    ],
+    "product": [
+        "system/product/etc/build.prop",
+        "system/product/build.prop",
+        "system/system/product/etc/build.prop",
+    ],
+    "system_ext": [
+        "system/system_ext/etc/build.prop",
+        "system/system_ext/build.prop",
+        "system/system/system_ext/etc/build.prop",
+    ],
+    "mi_ext": [
+        "system/mi_ext/etc/build.prop",
+        "system/mi_ext/build.prop",
+    ],
+}
+
+
 def _find_partition_build_props(project_dir: Path, partition: str) -> List[Path]:
-    """Find real build.prop files inside common MIO Kitchen unpacked layouts."""
-    part_dir = project_dir / partition
-    if not part_dir.is_dir():
-        return []
-    candidates = [
-        part_dir / "build.prop",
-        part_dir / "etc" / "build.prop",
-        part_dir / partition / "build.prop",
-        part_dir / partition / "etc" / "build.prop",
-        part_dir / "default.prop",
-        part_dir / "etc" / "prop.default",
-    ]
+    """Find real build.prop files in top-level AND nested SAR/merged MIO Kitchen layouts."""
     found: List[Path] = []
     seen = set()
-    for c in candidates:
-        if c.is_file() and c.resolve() not in seen:
-            seen.add(c.resolve())
-            found.append(c)
-    if not found:
-        # Fallback bounded scan inside partition (max depth 3)
-        for p in sorted(part_dir.glob("*/build.prop")) + sorted(part_dir.glob("*/*/build.prop")):
-            if p.is_file() and p.resolve() not in seen:
-                seen.add(p.resolve())
+
+    def _add(p: Path) -> None:
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
                 found.append(p)
+
+    part_dir = project_dir / partition
+    if part_dir.is_dir():
+        for c in (
+            part_dir / "build.prop",
+            part_dir / "etc" / "build.prop",
+            part_dir / partition / "build.prop",
+            part_dir / partition / "etc" / "build.prop",
+            part_dir / "default.prop",
+            part_dir / "etc" / "prop.default",
+        ):
+            _add(c)
+
+    # Also inspect nested SAR / merged locations (e.g. system/system_dlkm/etc/build.prop)
+    for rel in _NESTED_PARTITION_PROPS.get(partition, []):
+        _add(project_dir / rel)
+
+    if not found and part_dir.is_dir():
+        # Bounded fallback scan inside partition (max depth 3), excluding known nested sub-partitions
+        skip_names = {"system_dlkm", "vendor_dlkm", "product", "system_ext", "odm", "mi_ext"} - {partition}
+        for p in sorted(part_dir.glob("*/build.prop")) + sorted(part_dir.glob("*/*/build.prop")):
+            if any(part_name in skip_names for part_name in p.relative_to(part_dir).parts):
+                continue
+            _add(p)
     return found
 
 
 def _merge_prop_files(paths: List[Path]) -> str:
-    """Concatenate build.prop files in a partition preserving exact key=value pairs."""
+    """Return raw file verbatim when single, otherwise concatenate preserving exact key=value pairs."""
+    if len(paths) == 1:
+        return _safe_read_text(paths[0])
     chunks: List[str] = []
     for p in paths:
         txt = _safe_read_text(p)
@@ -759,7 +810,7 @@ def mio_sync(project_dir: Path) -> Dict:
             "mi_ext",
             "boot",
         )
-        if (project_dir / name).is_dir()
+        if (project_dir / name).is_dir() or (name != "boot" and bool(_find_partition_build_props(project_dir, name)))
     ]
 
     raw_build_props: Dict[str, str] = {}
@@ -781,13 +832,16 @@ def mio_sync(project_dir: Path) -> Dict:
                 for k, v in parsed.items():
                     all_parsed_props.setdefault(k, v)
         file_count = 0
-        try:
-            for _root, _dirs, files in os.walk(part_dir):
-                file_count += len(files)
-                if file_count > 12000:
-                    break
-        except OSError:
-            pass
+        if part_dir.is_dir():
+            try:
+                for _root, _dirs, files in os.walk(part_dir):
+                    file_count += len(files)
+                    if file_count > 12000:
+                        break
+            except OSError:
+                pass
+        elif prop_files:
+            file_count = len(prop_files)
         partition_stats[part] = {
             "fileCount": file_count,
             "hasBuildProp": part in raw_build_props,
