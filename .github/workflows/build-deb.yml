@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-deb:
     runs-on: ubuntu-latest
@@ -39,16 +42,18 @@ jobs:
           npm run lint
           npm run build
 
-      - name: Prepare 100% offline bundled tools (JRE + Android tools + FS utils)
+      - name: Verify Python desktop launcher & engine syntax
+        run: |
+          python3 -m py_compile desktop/myporter_desktop.py engine/myporter_engine.py
+          bash -n desktop/polkit/myporter-helper desktop/polkit/postinst.sh
+
+      - name: Prepare 100% offline bundled tools (minimal JRE + Android tools + FS utils)
         run: |
           mkdir -p offline-tools
-          # Build minimal offline JRE with jlink (cuts ~180MB compared to full JDK)
-          jlink --add-modules java.base,java.logging,java.security.jgss,java.xml,jdk.crypto.ec \
-            --strip-debug --no-man-pages --no-header-files --compress=2 \
-            --output offline-tools/jre
-          # Copy system Linux utilities required for offline ELF & filesystem checks
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends erofs-utils e2fsprogs openssl binutils unzip curl
+          sudo apt-get install -y --no-install-recommends erofs-utils e2fsprogs openssl binutils unzip curl xz-utils dpkg-dev
+
+          # Copy system Linux utilities required for offline ELF & filesystem checks
           cp "$(command -v openssl)" offline-tools/openssl
           cp "$(command -v readelf)" offline-tools/readelf
           if command -v mkfs.erofs >/dev/null 2>&1; then
@@ -56,11 +61,15 @@ jobs:
             chmod +x offline-tools/mkfs.erofs
           fi
           chmod +x offline-tools/openssl offline-tools/readelf
+          strip --strip-unneeded offline-tools/openssl offline-tools/readelf 2>/dev/null || true
+          [ -f offline-tools/mkfs.erofs ] && strip --strip-unneeded offline-tools/mkfs.erofs 2>/dev/null || true
+
           # Fetch AOSP avbtool.py directly from upstream during CI build
           curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
             | base64 -d > offline-tools/avbtool.py
           chmod +x offline-tools/avbtool.py
-          # Fetch Android command-line tools to bundle zipalign (-P 16) and apksigner.jar offline
+
+          # Fetch Android build-tools 35.0.0 to bundle zipalign (-P 16) and apksigner.jar offline
           curl -fsSL -o /tmp/cmdline-tools.zip \
             "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
           unzip -q /tmp/cmdline-tools.zip -d /tmp/android-sdk
@@ -70,7 +79,6 @@ jobs:
             /tmp/android-sdk/cmdline-tools/NOTICE.txt \
             /tmp/android-sdk/cmdline-tools/source.properties \
             /tmp/android-sdk/cmdline-tools/latest/ || true
-          # Disable pipefail for `yes | sdkmanager` to avoid SIGPIPE (exit 141)
           set +o pipefail
           yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager \
             --sdk_root=/tmp/android-sdk "build-tools;35.0.0" > /dev/null
@@ -78,36 +86,151 @@ jobs:
           cp /tmp/android-sdk/build-tools/35.0.0/zipalign offline-tools/zipalign
           if [ -d /tmp/android-sdk/build-tools/35.0.0/lib64 ]; then
             cp -r /tmp/android-sdk/build-tools/35.0.0/lib64 offline-tools/lib64
+            strip --strip-unneeded offline-tools/lib64/*.so 2>/dev/null || true
           fi
           cp /tmp/android-sdk/build-tools/35.0.0/lib/apksigner.jar offline-tools/apksigner.jar
           chmod +x offline-tools/zipalign
+
+          # Auto-detect exact Java modules required by apksigner.jar (+ jdk.crypto.ec for ECDSA keys)
+          JDEPS_MODS="$(jdeps --ignore-missing-deps --multi-release 17 --print-module-deps offline-tools/apksigner.jar 2>/dev/null | tr -d '[:space:]' || true)"
+          if [ -n "$JDEPS_MODS" ]; then
+            JRE_MODS="$(printf '%s,java.logging,jdk.crypto.ec\n' "$JDEPS_MODS" | tr ',' '\n' | sed '/^$/d' | sort -u | paste -sd, -)"
+          else
+            JRE_MODS="java.base,java.logging,java.security.jgss,java.xml,jdk.crypto.ec"
+          fi
+          echo "Building minimal offline JRE with modules: ${JRE_MODS}"
+          jlink --add-modules "${JRE_MODS}" \
+            --strip-debug --no-man-pages --no-header-files --compress=2 \
+            --output offline-tools/jre
+
+          # Strip non-essential debug/symbol bloat in JRE shared objects
+          find offline-tools/jre -name '*.so' -exec strip --strip-unneeded {} + 2>/dev/null || true
+
+          # Smoke-test bundled offline tools on the stripped minimal JRE
+          offline-tools/jre/bin/java -jar offline-tools/apksigner.jar --version
+          python3 offline-tools/avbtool.py version
           sha256sum offline-tools/avbtool.py offline-tools/zipalign offline-tools/apksigner.jar > offline-tools/SHA256SUMS.txt
+          echo "=== Offline tools uncompressed size ==="
+          du -sh offline-tools offline-tools/*
 
-      - name: Ensure helper scripts are executable
+      - name: Build ultra-compressed native Ubuntu .deb (GTK3 + WebKit2GTK)
         run: |
-          chmod +x desktop/polkit/myporter-helper desktop/polkit/postinst.sh engine/myporter_engine.py
+          VERSION="1.0.0"
+          ARCH="amd64"
+          PKG="myporter_${VERSION}_${ARCH}"
+          STAGE="/tmp/${PKG}"
+          rm -rf "$STAGE" dist-deb
+          mkdir -p dist-deb \
+            "$STAGE/DEBIAN" \
+            "$STAGE/opt/myporter/desktop" \
+            "$STAGE/opt/myporter/engine" \
+            "$STAGE/opt/myporter/tools" \
+            "$STAGE/opt/myporter/ui" \
+            "$STAGE/usr/bin" \
+            "$STAGE/usr/lib/myporter" \
+            "$STAGE/usr/share/applications" \
+            "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+            "$STAGE/usr/share/polkit-1/actions"
 
-      - name: Install Electron & electron-builder (CI only)
-        run: |
-          npm install --legacy-peer-deps --no-save --no-audit --no-fund electron@^35.0.0 electron-builder@^26.0.0
+          # Copy React build, drop chat attachment screenshots, and strip external Google Fonts + crossorigin
+          cp -r dist/. "$STAGE/opt/myporter/ui/"
+          rm -rf "$STAGE/opt/myporter/ui/assets/aistudio"
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          idx = Path("/tmp/myporter_1.0.0_amd64/opt/myporter/ui/index.html")
+          html = idx.read_text(encoding="utf-8")
+          html = re.sub(r'<link[^>]+fonts\.(googleapis|gstatic)\.com[^>]*/?>\s*', '', html, flags=re.I | re.S)
+          html = re.sub(r'\s+crossorigin(?:="[^"]*")?', '', html, flags=re.I)
+          idx.write_text(html, encoding="utf-8")
+          PY
 
-      - name: Package Ubuntu .deb via electron-builder
-        run: |
-          ELECTRON_VER="$(node -p "require('./node_modules/electron/package.json').version")"
-          echo "Packaging MyPorter with Electron ${ELECTRON_VER}"
-          npx electron-builder --config desktop/electron-builder.yml \
-            -c.electronVersion="${ELECTRON_VER}" \
-            -c.extraMetadata.name="myporter" \
-            -c.extraMetadata.version="1.0.0" \
-            -c.extraMetadata.main="desktop/main.cjs" \
-            -c.extraMetadata.author="MyPorter <contact@myporter.local>" \
-            -c.extraMetadata.homepage="https://github.com/myporter/myporter" \
-            -c.extraMetadata.description="Outil desktop Ubuntu 100 % hors-ligne pour le portage chirurgical de custom ROMs Android 12 à 17." \
-            --linux deb --publish never
+          # Copy Python desktop launcher, porting engine & offline tools
+          cp desktop/myporter_desktop.py "$STAGE/opt/myporter/desktop/myporter_desktop.py"
+          cp engine/myporter_engine.py "$STAGE/opt/myporter/engine/myporter_engine.py"
+          cp -r offline-tools/. "$STAGE/opt/myporter/tools/"
+          chmod 0755 "$STAGE/opt/myporter/desktop/myporter_desktop.py" "$STAGE/opt/myporter/engine/myporter_engine.py"
 
-      - name: Upload .deb artifact
+          # Polkit helper & policy
+          install -m 0755 desktop/polkit/myporter-helper "$STAGE/usr/lib/myporter/myporter-helper"
+          install -m 0644 desktop/polkit/org.myporter.helper.policy "$STAGE/usr/share/polkit-1/actions/org.myporter.helper.policy"
+
+          # Executable CLI wrapper
+          cat > "$STAGE/usr/bin/myporter" <<'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/python3 /opt/myporter/desktop/myporter_desktop.py "$@"
+          EOF
+          chmod 0755 "$STAGE/usr/bin/myporter"
+
+          # Desktop menu entry & SVG icon
+          install -m 0644 desktop/myporter.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/myporter.svg"
+          cat > "$STAGE/usr/share/applications/myporter.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=MyPorter
+          Comment=Portage chirurgical et hors-ligne de custom ROMs Android 12 à 17
+          Exec=/usr/bin/myporter
+          Icon=myporter
+          Terminal=false
+          Type=Application
+          Categories=Development;Utility;
+          StartupWMClass=myporter_desktop.py
+          EOF
+
+          # Debian control & postinst
+          INSTALLED_KB="$(du -sk "$STAGE" | awk '{print $1}')"
+          cat > "$STAGE/DEBIAN/control" <<EOF
+          Package: myporter
+          Version: ${VERSION}
+          Section: devel
+          Priority: optional
+          Architecture: ${ARCH}
+          Installed-Size: ${INSTALLED_KB}
+          Depends: python3, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, pkexec | policykit-1
+          Maintainer: MyPorter <contact@myporter.local>
+          Description: Portage chirurgical et hors-ligne de custom ROMs Android 12-17
+           Outil desktop Ubuntu 100 % hors-ligne synchronisé avec MIO Kitchen pour la
+           fusion build.prop, l'analyse HAL/VINTF, la re-signature atomique (APK/APEX/VBMeta)
+           et la gestion des caches ART.
+          EOF
+          install -m 0755 desktop/polkit/postinst.sh "$STAGE/DEBIAN/postinst"
+
+          # Maximum XZ compression
+          dpkg-deb --root-owner-group -Zxz -z9 --build "$STAGE" "dist-deb/${PKG}.deb"
+          (cd dist-deb && sha256sum "${PKG}.deb" > "${PKG}.deb.sha256")
+
+          echo "=== Final .deb size ==="
+          ls -lh dist-deb/
+          SIZE_BYTES="$(stat -c%s "dist-deb/${PKG}.deb")"
+          SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
+          echo "DEB_SIZE_MB=${SIZE_MB}"
+          if [ "$SIZE_BYTES" -gt $((75 * 1024 * 1024)) ]; then
+            echo "ERREUR : Le fichier .deb (${SIZE_MB} Mo) dépasse la limite de 75 Mo." >&2
+            exit 1
+          fi
+
+      - name: Publish direct .deb download via GitHub Release (no corrupted ZIP wrapper)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: MyPorter v1.0.0 — Paquet Ubuntu (.deb)
+          body: |
+            Téléchargez directement **`myporter_1.0.0_amd64.deb`** (sans dézipper !) puis installez-le sur Ubuntu :
+            ```bash
+            sudo apt install ./myporter_1.0.0_amd64.deb
+            ```
+            Vérification d'intégrité optionnelle : `sha256sum -c myporter_1.0.0_amd64.deb.sha256`
+          prerelease: false
+          make_latest: "true"
+          files: |
+            dist-deb/myporter_1.0.0_amd64.deb
+            dist-deb/myporter_1.0.0_amd64.deb.sha256
+
+      - name: Upload uncompressed .deb artifact (backup)
         uses: actions/upload-artifact@v4
         with:
           name: myporter-ubuntu-offline-deb
-          path: dist-electron/*.deb
+          path: |
+            dist-deb/myporter_1.0.0_amd64.deb
+            dist-deb/myporter_1.0.0_amd64.deb.sha256
+          compression-level: 0
           retention-days: 30
