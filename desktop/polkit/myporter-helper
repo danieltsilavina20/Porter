@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Dedicated privileged helper invoked exclusively via pkexec.
+# Restricts allowed commands to explicit safe subcommands on the Python offline engine.
+
+ACTION="${1:-}"
+shift || true
+
+case "$ACTION" in
+  mio-sync|patch-vbmeta|art-regenerator)
+    exec /usr/bin/python3 /opt/myporter/engine/myporter_engine.py "$ACTION" "$@"
+    ;;
+  *)
+    echo "Action non autorisée : $ACTION" >&2
+    exit 1
+    ;;
+esac

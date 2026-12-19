@@ -1,0 +1,79 @@
+name: Build Ubuntu Offline DEB
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 17 (for jlink minimal offline JRE)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests (core porting engine)
+        run: npx --yes tsx --test src/engine/engine.test.ts
+
+      - name: Type-check & build React UI
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Prepare 100% offline bundled tools (JRE + Android tools + FS utils)
+        run: |
+          mkdir -p offline-tools
+          # Build minimal offline JRE with jlink (cuts ~180MB compared to full JDK)
+          jlink --add-modules java.base,java.logging,java.security.jgss,java.xml \
+            --strip-debug --no-man-pages --no-header-files --compress=2 \
+            --output offline-tools/jre
+          # Copy system Linux utilities required for offline ELF & filesystem checks
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends erofs-utils e2fsprogs openssl binutils
+          cp "$(command -v openssl)" offline-tools/openssl
+          cp "$(command -v readelf)" offline-tools/readelf
+          cp "$(command -v mkfs.erofs)" offline-tools/mkfs.erofs || true
+          chmod +x offline-tools/openssl offline-tools/readelf
+          # Fetch AOSP avbtool.py directly from upstream during CI build
+          curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
+            | base64 -d > offline-tools/avbtool.py
+          chmod +x offline-tools/avbtool.py
+          # Fetch Android command-line tools to bundle zipalign (-P 16) and apksigner.jar offline
+          curl -fsSL -o /tmp/cmdline-tools.zip \
+            "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/android-sdk
+          mkdir -p /tmp/android-sdk/cmdline-tools/latest
+          mv /tmp/android-sdk/cmdline-tools/bin /tmp/android-sdk/cmdline-tools/lib /tmp/android-sdk/cmdline-tools/NOTICE.txt /tmp/android-sdk/cmdline-tools/source.properties /tmp/android-sdk/cmdline-tools/latest/ || true
+          yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk "build-tools;35.0.0" > /dev/null
+          cp /tmp/android-sdk/build-tools/35.0.0/zipalign offline-tools/zipalign
+          cp /tmp/android-sdk/build-tools/35.0.0/lib/apksigner.jar offline-tools/apksigner.jar
+          chmod +x offline-tools/zipalign
+          sha256sum offline-tools/avbtool.py offline-tools/zipalign offline-tools/apksigner.jar > offline-tools/SHA256SUMS.txt
+
+      - name: Package Ubuntu .deb via electron-builder
+        run: |
+          npx --yes electron-builder --config desktop/electron-builder.yml \
+            -c.extraMetadata.main=desktop/main.cjs \
+            --linux deb --publish never
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: myporter-ubuntu-offline-deb
+          path: dist-electron/*.deb
+          retention-days: 30

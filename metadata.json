@@ -1,0 +1,6 @@
+{
+  "name": "MyPorter",
+  "description": "Outil desktop Ubuntu 100 % hors-ligne pour le portage chirurgical et sécurisé de custom ROMs Android 12 à 17 synchronisé avec MIO Kitchen.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

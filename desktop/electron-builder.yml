@@ -1,0 +1,38 @@
+appId: org.myporter.desktop
+productName: MyPorter
+directories:
+  output: dist-electron
+files:
+  - dist/**/*
+  - desktop/main.cjs
+  - desktop/preload.cjs
+  - package.json
+extraResources:
+  - from: engine
+    to: engine
+  - from: offline-tools
+    to: tools
+  - from: desktop/polkit
+    to: polkit
+linux:
+  target:
+    - deb
+  category: Development
+  maintainer: MyPorter <contact@myporter.local>
+  synopsis: Portage chirurgical et hors-ligne de custom ROMs Android 12-17
+  description: >
+    Outil desktop Ubuntu 100 % hors-ligne synchronisé avec MIO Kitchen pour la
+    fusion build.prop, l'analyse HAL/VINTF, la re-signature atomique (APK/APEX/VBMeta)
+    et la gestion des caches ART.
+  depends:
+    - python3
+    - policykit-1
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - libatspi2.0-0
+deb:
+  afterInstall: desktop/polkit/postinst.sh
+  packageCategory: devel
+  priority: optional
