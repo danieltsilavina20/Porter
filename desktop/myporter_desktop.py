@@ -2,18 +2,44 @@
 """
 MyPorter — Lanceur desktop natif Ubuntu (GTK3 + WebKit2GTK)
 100 % hors-ligne, démarrage instantané, zéro sandbox Chromium / AppArmor.
-Expose window.myporterDesktop vers l'interface React compilée dans /opt/myporter/ui.
+Sert l'interface React via un serveur HTTP local strictement lié à 127.0.0.1
+(élimine les blocages CORS / ES modules des schémas URI personnalisés sous WebKit2GTK)
+et désactive le rendu DMA-BUF par défaut pour éviter l'écran blanc sous Ubuntu 24.04–25.10.
 """
 
 from __future__ import annotations
 
+import http.server
 import json
 import mimetypes
 import os
 import subprocess
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+# Must be set BEFORE importing gi / WebKit2 (fixes blank white window on Ubuntu 24.04 / 25.04 / 25.10)
+if os.environ.get("MYPORTER_ENABLE_DMABUF") != "1":
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+if os.environ.get("MYPORTER_SOFTWARE") == "1":
+    os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+
+LOG_FILE = Path.home() / ".config" / "myporter" / "desktop.log"
+
+
+def log_line(message: str) -> None:
+    line = f"[{datetime.now().isoformat(timespec='seconds')}] {message}"
+    sys.stderr.write(f"[MyPorter] {message}\n")
+    sys.stderr.flush()
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+
 
 try:
     import gi
@@ -21,22 +47,21 @@ try:
     gi.require_version("Gtk", "3.0")
     try:
         gi.require_version("WebKit2", "4.1")
+        WEBKIT_API = "4.1"
     except ValueError:
         gi.require_version("WebKit2", "4.0")
-    from gi.repository import Gio, GLib, Gtk, WebKit2
+        WEBKIT_API = "4.0"
+    from gi.repository import Gdk, GLib, Gtk, WebKit2
 except Exception as exc:  # pragma: no cover - runtime system dependency guard
-    sys.stderr.write(
-        "[MyPorter] Dépendances GTK/WebKit2 manquantes.\n"
-        "Installez : sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n"
-        f"Détail : {exc}\n"
+    log_line(
+        "Dépendances GTK/WebKit2 manquantes. "
+        f"Installez python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1. Détail : {exc}"
     )
     sys.exit(1)
 
-APP_SCHEME = "myporter"
-APP_HOST = "app"
-APP_ORIGIN = f"{APP_SCHEME}://{APP_HOST}"
 ALLOWED_HELPER_ACTIONS = frozenset({"mio-sync", "patch-vbmeta", "art-regenerator"})
 HELPER_PATH = "/usr/lib/myporter/myporter-helper"
+PREFERRED_LOCAL_PORT = 49173
 
 UI_DIR = Path(
     os.environ.get("MYPORTER_UI_DIR")
@@ -66,6 +91,46 @@ BRIDGE_SCRIPT = r"""
   if (window.myporterDesktop) return;
   let seq = 0;
   const pending = new Map();
+
+  function showFatalOverlay(title, detail) {
+    try {
+      const render = function() {
+        if (!document.body || document.getElementById('__myporter_err')) return;
+        const box = document.createElement('div');
+        box.id = '__myporter_err';
+        box.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#F4F5F7;color:#111827;font-family:system-ui,sans-serif;padding:32px;overflow:auto;';
+        box.innerHTML = '<div style="max-width:680px;margin:0 auto;background:#fff;border:1px solid #E5E7EB;border-radius:10px;padding:24px;">'
+          + '<h2 style="margin:0 0 8px;font-size:18px;color:#991B1B;">' + title + '</h2>'
+          + '<pre style="margin:0;white-space:pre-wrap;font-size:12px;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:6px;padding:12px;"></pre>'
+          + '</div>';
+        box.querySelector('pre').textContent = String(detail || 'Erreur inconnue');
+        document.body.appendChild(box);
+      };
+      if (document.body) render();
+      else window.addEventListener('DOMContentLoaded', render, { once: true });
+    } catch (_e) {}
+  }
+
+  function sendRaw(payload) {
+    try {
+      window.webkit.messageHandlers.myporterBridge.postMessage(JSON.stringify(payload));
+    } catch (_e) {}
+  }
+
+  window.addEventListener('error', function(ev) {
+    const msg = (ev && ev.message ? ev.message : 'Erreur JavaScript') +
+      (ev && ev.filename ? ' @ ' + ev.filename + ':' + ev.lineno : '');
+    sendRaw({ id: 0, method: 'logError', payload: { message: msg } });
+    const root = document.getElementById('root');
+    if (!root || root.childElementCount === 0) {
+      showFatalOverlay('Erreur lors du chargement de MyPorter', msg);
+    }
+  });
+
+  window.addEventListener('unhandledrejection', function(ev) {
+    const reason = ev && ev.reason ? (ev.reason.stack || ev.reason.message || String(ev.reason)) : 'Promise rejetée';
+    sendRaw({ id: 0, method: 'logError', payload: { message: 'unhandledrejection: ' + reason } });
+  });
 
   window.__myporterResolve = function(id, ok, value) {
     const entry = pending.get(id);
@@ -116,50 +181,89 @@ def guess_mime(file_path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
-def resolve_ui_file(raw_path: str) -> Path | None:
-    rel = (raw_path or "/").split("?", 1)[0].split("#", 1)[0].lstrip("/")
+def resolve_ui_file(ui_root: Path, raw_path: str) -> Path | None:
+    parsed_path = unquote(urlsplit(raw_path or "/").path)
+    rel = parsed_path.lstrip("/")
     if not rel:
         rel = "index.html"
-    candidate = (UI_DIR / rel).resolve()
+    candidate = (ui_root / rel).resolve()
     try:
-        candidate.relative_to(UI_DIR)
+        candidate.relative_to(ui_root)
     except ValueError:
         return None
     if candidate.is_file():
         return candidate
     if "." not in Path(rel).name:
-        fallback = (UI_DIR / "index.html").resolve()
+        fallback = (ui_root / "index.html").resolve()
         if fallback.is_file():
             return fallback
     return None
 
 
-def make_not_found_error(message: str) -> GLib.Error:
-    return GLib.Error.new_literal(
-        Gio.io_error_quark(), message, Gio.IOErrorEnum.NOT_FOUND
-    )
+class LocalUIHandler(http.server.BaseHTTPRequestHandler):
+    ui_root: Path = UI_DIR
 
-
-def on_uri_scheme_request(request: WebKit2.URISchemeRequest) -> None:
-    target = resolve_ui_file(request.get_path())
-    if target is None:
-        request.finish_error(make_not_found_error(f"Ressource introuvable : {request.get_path()}"))
+    def log_message(self, _format: str, *args: object) -> None:
+        # Keep stdout quiet during normal operation
         return
+
+    def _serve(self, send_body: bool) -> None:
+        target = resolve_ui_file(self.ui_root, self.path)
+        if target is None:
+            log_line(f"HTTP 404: {self.path}")
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            log_line(f"HTTP 500 ({target}): {exc}")
+            self.send_response(500)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", guess_mime(target))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if send_body:
+            self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._serve(True)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._serve(False)
+
+
+def start_local_server(ui_root: Path) -> tuple[http.server.ThreadingHTTPServer, str]:
+    handler_cls = type("MyPorterUIHandler", (LocalUIHandler,), {"ui_root": ui_root})
     try:
-        data = target.read_bytes()
-    except OSError as exc:
-        request.finish_error(make_not_found_error(str(exc)))
-        return
-    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
-    request.finish(stream, len(data), guess_mime(target))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", PREFERRED_LOCAL_PORT), handler_cls)
+    except OSError:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{port}"
+    return server, origin
 
 
 class MyPorterWindow(Gtk.Window):
-    def __init__(self) -> None:
+    def __init__(self, app_origin: str, server: http.server.ThreadingHTTPServer) -> None:
         super().__init__(title="MyPorter — Portage de custom ROM")
+        self._app_origin = app_origin
+        self._server = server
+
         self.set_default_size(1440, 900)
         self.set_size_request(1024, 680)
         self.set_position(Gtk.WindowPosition.CENTER)
+
+        # Match app canvas color during initial frame
+        bg = Gdk.RGBA()
+        if bg.parse("#F4F5F7"):
+            self.override_background_color(Gtk.StateFlags.NORMAL, bg)
 
         icon_path = Path("/usr/share/icons/hicolor/scalable/apps/myporter.svg")
         if icon_path.is_file():
@@ -167,14 +271,6 @@ class MyPorterWindow(Gtk.Window):
                 self.set_icon_from_file(str(icon_path))
             except GLib.Error:
                 pass
-
-        context = WebKit2.WebContext.get_default()
-        security = context.get_security_manager()
-        context.register_uri_scheme(APP_SCHEME, on_uri_scheme_request)
-        security.register_uri_scheme_as_local(APP_SCHEME)
-        security.register_uri_scheme_as_secure(APP_SCHEME)
-        if hasattr(security, "register_uri_scheme_as_cors_enabled"):
-            security.register_uri_scheme_as_cors_enabled(APP_SCHEME)
 
         ucm = WebKit2.UserContentManager()
         ucm.add_script(
@@ -190,19 +286,42 @@ class MyPorterWindow(Gtk.Window):
         ucm.connect("script-message-received::myporterBridge", self._on_bridge_message)
 
         self.webview = WebKit2.WebView.new_with_user_content_manager(ucm)
+        if hasattr(self.webview, "set_background_color") and bg.parse("#F4F5F7"):
+            self.webview.set_background_color(bg)
+
         settings = self.webview.get_settings()
         settings.set_enable_javascript(True)
         settings.set_enable_html5_local_storage(True)
         settings.set_enable_webgl(False)
+        if hasattr(settings, "set_enable_write_console_messages_to_stdout"):
+            settings.set_enable_write_console_messages_to_stdout(True)
         settings.set_enable_developer_extras(bool(os.environ.get("MYPORTER_DEBUG")))
 
         self.webview.connect("decide-policy", self._on_decide_policy)
         self.webview.connect("load-failed", self._on_load_failed)
+        if WebKit2.WebView.__gtype__.name and hasattr(self.webview, "connect"):
+            try:
+                self.webview.connect("web-process-terminated", self._on_web_process_terminated)
+            except TypeError:
+                pass
 
         self.add(self.webview)
-        self.connect("destroy", Gtk.main_quit)
+        self.connect("destroy", self._on_destroy)
 
-        self.webview.load_uri(f"{APP_ORIGIN}/index.html")
+        entry_url = f"{self._app_origin}/index.html"
+        log_line(
+            f"Démarrage WebKit2 {WEBKIT_API} | UI={UI_DIR} | URL={entry_url} | "
+            f"DMABUF_DISABLED={os.environ.get('WEBKIT_DISABLE_DMABUF_RENDERER', '0')}"
+        )
+        self.webview.load_uri(entry_url)
+
+    def _on_destroy(self, _widget: Gtk.Widget) -> None:
+        try:
+            self._server.shutdown()
+            self._server.server_close()
+        except Exception:
+            pass
+        Gtk.main_quit()
 
     def _resolve_js(self, call_id: int, ok: bool, value: object) -> bool:
         encoded = json.dumps(value, ensure_ascii=False)
@@ -226,7 +345,7 @@ class MyPorterWindow(Gtk.Window):
         ):
             action = decision.get_navigation_action()
             uri = action.get_request().get_uri() or ""
-            if uri and not uri.startswith(f"{APP_SCHEME}://"):
+            if uri and not uri.startswith(self._app_origin) and not uri.startswith("about:"):
                 decision.ignore()
                 return True
         return False
@@ -238,8 +357,13 @@ class MyPorterWindow(Gtk.Window):
         failing_uri: str,
         error: GLib.Error,
     ) -> bool:
-        sys.stderr.write(f"[MyPorter] Échec chargement {failing_uri}: {error.message}\n")
+        log_line(f"Échec chargement {failing_uri}: {error.message}")
         return False
+
+    def _on_web_process_terminated(
+        self, _webview: WebKit2.WebView, reason: object
+    ) -> None:
+        log_line(f"Processus de rendu WebKit arrêté : {reason}")
 
     def _on_bridge_message(
         self, _ucm: WebKit2.UserContentManager, js_result: object
@@ -259,6 +383,9 @@ class MyPorterWindow(Gtk.Window):
         method = msg.get("method", "")
         payload = msg.get("payload") or {}
 
+        if method == "logError":
+            log_line(f"JS: {payload.get('message', '')}")
+            return
         if method == "pickDirectory":
             self._handle_pick_directory(call_id, payload)
         elif method == "runPrivileged":
@@ -330,9 +457,10 @@ class MyPorterWindow(Gtk.Window):
 
 def main() -> int:
     if not (UI_DIR / "index.html").is_file():
-        sys.stderr.write(f"[MyPorter] Interface introuvable dans : {UI_DIR}\n")
+        log_line(f"Interface introuvable dans : {UI_DIR}")
         return 1
-    win = MyPorterWindow()
+    server, origin = start_local_server(UI_DIR)
+    win = MyPorterWindow(origin, server)
     win.show_all()
     Gtk.main()
     return 0
