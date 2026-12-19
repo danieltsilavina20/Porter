@@ -1,1096 +1,643 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Menu } from 'lucide-react';
 import {
-  ApexTarget,
-  ApplyOutputResult,
-  ArtCacheItem,
-  ArtConfig,
-  BackupSnapshot,
-  BuildPropConfig,
-  HalConfig,
-  HalDiagnosticsSummary,
-  HalIssue,
-  HalResolutionStatus,
-  KeystoreBundle,
-  LogEntry,
-  ModuleId,
+  FileDiff,
+  FolderGit2,
+  Menu,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import {
+  BaseRomData,
+  DeviceProfile,
   OutputMode,
   PartitionName,
-  PipelineStepState,
-  PipelineTaskId,
-  PropDiffItem,
-  RomProject,
-  SignerConfig,
-  SignerDiagnosticsSummary,
-  SigningCluster,
-  VbmetaTarget,
+  PropTargetHit,
+  PropZone,
+  StepId,
+  TargetPartitionName,
+  TargetProjectData,
+  TrialRecord,
 } from './types/myporter';
 import {
-  DEMO_APEX_TARGETS,
-  DEMO_ART_ITEMS,
-  DEMO_BASE_PROJECT,
-  DEMO_EXTRA_HAL_ISSUES,
-  DEMO_SIGNING_CLUSTERS,
-  DEMO_TARGET_PROJECT,
-  DEMO_VBMETA_TARGETS,
-} from './data/demoProjects';
+  PRELOADED_TARGET_RAPHAEL,
+  TUCANA_DEVICE_PROFILE,
+} from './data/realPresets';
 import {
-  applyAutoRecommendations,
-  buildBuildPropPatchPayload,
-  buildPropDiagnosticReport,
-  detectSdkRegression,
-  diffBuildProps,
-  serializeMergedBuildProp,
+  TARGET_PARTITIONS,
+  buildDiagnosticReport,
+  buildPatchPayload,
+  buildSurgicalPlan,
+  buildTargetRadar,
+  patchBuildPropContentExact,
 } from './engine/propEngine';
-import { compareVintfManifestAndMatrix } from './engine/halEngine';
 import {
-  detectSharedUidConflicts,
-  generatePortableKeystore,
-} from './engine/signerEngine';
-import { applyArtStrategy } from './engine/artEngine';
-import { downloadTextFile, formatTimeNow } from './utils/download';
-import { Sidebar } from './components/Sidebar';
-import { HomeView } from './components/HomeView';
-import { AllInOneView } from './components/AllInOneView';
-import { BuildProperView } from './components/BuildProperView';
-import { HalBlobView } from './components/HalBlobView';
-import { AtomicSignerView, SignerApplyResult } from './components/AtomicSignerView';
-import { ArtRegeneratorView } from './components/ArtRegeneratorView';
+  extractDeviceTreeFromFiles,
+  fetchGithubDeviceTree,
+} from './engine/deviceTreeEngine';
+import { downloadTextFile } from './utils/download';
+import { SourcesView } from './components/SourcesView';
+import { SurgicalPlanView } from './components/SurgicalPlanView';
+import { DiffOutputView } from './components/DiffOutputView';
 
-const STORAGE_KEY = 'myporter_workspace_v1';
+const STORAGE_KEY = 'myporter_buildprop_v2';
 
-const DEFAULT_PIPELINE: PipelineStepState[] = [
-  {
-    id: 'build_prop',
-    label: 'Build prop',
-    description: 'Fusion chirurgicale des build.prop Cible/Base avec verrouillage des clés API critiques.',
-    enabled: true,
-    status: 'idle',
-    progress: 0,
-    configModule: 'build-proper',
-  },
-  {
-    id: 'hal_blob',
-    label: 'Hal and Blob',
-    description: 'Correction des écarts ELF 16 Ko, dépendances .so, VINTF (HIDL/AIDL) et overlays RRO.',
-    enabled: true,
-    status: 'idle',
-    progress: 0,
-    configModule: 'hal-blob',
-  },
-  {
-    id: 'sign',
-    label: 'Signe',
-    description: 'Vérification des certificats d’origine et alignement préalable zipalign -P 16.',
-    enabled: true,
-    status: 'idle',
-    progress: 0,
-    configModule: 'atomic-signer',
-  },
-  {
-    id: 'atomic_sign',
-    label: 'Atomic sign',
-    description: 'Trousseau .key, clusters sharedUserId, conteneurs APEX/CAPEX, mac_permissions et vbmeta.',
-    enabled: true,
-    status: 'idle',
-    progress: 0,
-    configModule: 'atomic-signer',
-  },
-  {
-    id: 'art_generator',
-    label: 'Art generator',
-    description: 'Nettoyage sécurisé ou précompilation dex2oat des caches ART (.odex, .vdex, .art).',
-    enabled: true,
-    status: 'idle',
-    progress: 0,
-    configModule: 'art-regenerator',
-  },
-];
-
-const DEFAULT_BUILD_PROP_CONFIG: BuildPropConfig = {
-  mode: 'auto',
-  targetPartitions: ['system', 'system_ext', 'product', 'mi_ext'],
-  protectSystemApi: true,
-  preserveTargetFingerprint: true,
-  preferBaseDeviceIdentity: true,
-  syncDisplayDensity: true,
-  syncHardwareProps: true,
-  appliedCount: 0,
-};
-
-const DEFAULT_HAL_CONFIG: HalConfig = {
-  scanElfDeps: true,
-  check16kAlignment: true,
-  checkVintf: true,
-  checkOverlays: true,
-  checkEssentialApps: true,
-  autoResolveSafe: true,
-};
-
-const DEFAULT_SIGNER_CONFIG: SignerConfig = {
-  keystoreLoaded: false,
-  enableZipalign16k: true,
-  enableV1V2V3: true,
-  parallelWorkers: 8,
-  resignApexContainers: true,
-  patchMacPermissions: true,
-  patchAllVbmeta: true,
-  blockOnVendorSharedUid: true,
-};
-
-const DEFAULT_ART_CONFIG: ArtConfig = {
-  strategy: 'safe_clean',
-  preserveBaseProfiles: true,
-  clearDalvikOnFirstBoot: true,
-  verifyDex2oatBinary: true,
-  hostDex2oatPath: '/opt/myporter/tools/dex2oat64',
-  targetIsa: 'arm64-v8a',
-};
-
-const MODULE_TITLES: Record<ModuleId, string> = {
-  accueil: 'Accueil',
-  'all-in-one': 'All in one',
-  'build-proper': 'Build proper',
-  'hal-blob': 'HAL and BLOB',
-  'atomic-signer': 'Atomic signer',
-  'art-regenerator': 'Module art_regenerator',
-};
-
-function loadInitialKeystore(): KeystoreBundle | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { keystore?: KeystoreBundle | null };
-    return parsed.keystore?.autoLoadOnStart ? parsed.keystore : null;
-  } catch {
-    return null;
+function detectPartitionFromFilename(name: string): PartitionName | null {
+  const low = name.toLowerCase();
+  if (low.includes('system_ext')) return 'system_ext';
+  if (low.includes('mi_ext')) return 'mi_ext';
+  if (low.includes('product')) return 'product';
+  if (low.includes('vendor')) return 'vendor';
+  if (low.includes('odm')) return 'odm';
+  if (low.includes('system') || low === 'build.prop' || low.endsWith('.prop') || low.endsWith('.txt')) {
+    return 'system';
   }
+  return null;
 }
 
-export default function App() {
-  const [activeModule, setActiveModule] = useState<ModuleId>('accueil');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+function detectPartitionSmart(fileName: string, content: string): PartitionName {
+  if (/ro\.product\.system_ext\./.test(content)) return 'system_ext';
+  if (/ro\.product\.product\./.test(content)) return 'product';
+  if (/ro\.product\.vendor\./.test(content)) return 'vendor';
+  if (/ro\.product\.odm\./.test(content)) return 'odm';
+  if (/ro\.product\.system\./.test(content)) return 'system';
+  return detectPartitionFromFilename(fileName) ?? 'system';
+}
 
-  const [targetProject, setTargetProject] = useState<RomProject | null>(DEMO_TARGET_PROJECT);
-  const [baseProject, setBaseProject] = useState<RomProject | null>(DEMO_BASE_PROJECT);
+export function App() {
+  const isDesktop = Boolean(window.myporterDesktop?.isDesktop);
 
-  const [buildPropConfig, setBuildPropConfig] =
-    useState<BuildPropConfig>(DEFAULT_BUILD_PROP_CONFIG);
-  const [propItems, setPropItems] = useState<PropDiffItem[]>(() =>
-    diffBuildProps(
-      DEMO_TARGET_PROJECT.rawBuildProps,
-      DEMO_BASE_PROJECT.rawBuildProps,
-      DEFAULT_BUILD_PROP_CONFIG
-    )
-  );
+  const [step, setStep] = useState<StepId>('sources');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [halConfig, setHalConfig] = useState<HalConfig>(DEFAULT_HAL_CONFIG);
-  const [halIssues, setHalIssues] = useState<HalIssue[]>(() => [
-    ...compareVintfManifestAndMatrix(
-      DEMO_BASE_PROJECT.rawVintfManifest!,
-      DEMO_TARGET_PROJECT.rawVintfMatrix!
-    ),
-    ...DEMO_EXTRA_HAL_ISSUES,
-  ]);
-
-  const [keystore, setKeystore] = useState<KeystoreBundle | null>(
-    () => loadInitialKeystore() ?? generatePortableKeystore('myporter_aosp_vermeer')
-  );
-  const [clusters, setClusters] = useState<SigningCluster[]>(DEMO_SIGNING_CLUSTERS);
-  const [apexTargets, setApexTargets] = useState<ApexTarget[]>(DEMO_APEX_TARGETS);
-  const [vbmetaTargets, setVbmetaTargets] = useState<VbmetaTarget[]>(DEMO_VBMETA_TARGETS);
-  const [signerConfig, setSignerConfig] = useState<SignerConfig>({
-    ...DEFAULT_SIGNER_CONFIG,
-    keystoreLoaded: true,
+  const [target, setTarget] = useState<TargetProjectData>(PRELOADED_TARGET_RAPHAEL);
+  const [baseRom, setBaseRom] = useState<BaseRomData | null>(null);
+  const [profile, setProfile] = useState<DeviceProfile>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as { profile?: DeviceProfile };
+        if (parsed.profile?.codename) return parsed.profile;
+      }
+    } catch {
+      // ignore storage error
+    }
+    return TUCANA_DEVICE_PROFILE;
   });
 
-  const [artConfig, setArtConfig] = useState<ArtConfig>(DEFAULT_ART_CONFIG);
-  const [artItems, setArtItems] = useState<ArtCacheItem[]>(DEMO_ART_ITEMS);
-
+  const [includeDescription, setIncludeDescription] = useState(false);
+  const [includeRomDeviceKeys, setIncludeRomDeviceKeys] = useState(true);
+  const [hits, setHits] = useState<PropTargetHit[]>([]);
   const [outputMode, setOutputMode] = useState<OutputMode>('out');
-  const [lastBuildApplyResult, setLastBuildApplyResult] = useState<ApplyOutputResult | null>(null);
-  const [lastHalApplyResult, setLastHalApplyResult] = useState<ApplyOutputResult | null>(null);
-  const [halDiagSummary, setHalDiagSummary] = useState<HalDiagnosticsSummary | null>(null);
-  const [lastSignerApplyResult, setLastSignerApplyResult] = useState<SignerApplyResult | null>(null);
-  const [signerDiagSummary, setSignerDiagSummary] = useState<SignerDiagnosticsSummary | null>(null);
-  const [isDiagBuildProp, setIsDiagBuildProp] = useState(false);
-  const [isDiagHal, setIsDiagHal] = useState(false);
-  const [isApplyingHal, setIsApplyingHal] = useState(false);
-  const [isDiagSigner, setIsDiagSigner] = useState(false);
-  const [isSigning, setIsSigning] = useState(false);
-  const [isDiagArt, setIsDiagArt] = useState(false);
 
-  const [pipelineSteps, setPipelineSteps] = useState<PipelineStepState[]>(DEFAULT_PIPELINE);
-  const [isExecuting, setIsExecuting] = useState(false);
-  const [backup, setBackup] = useState<BackupSnapshot | null>(null);
-  const [logs, setLogs] = useState<LogEntry[]>([
-    {
-      id: 'init-1',
-      timestamp: formatTimeNow(),
-      level: 'info',
-      module: 'Système',
-      message: 'Projets de démonstration MIO Kitchen chargés (Cible vermeer A16 · Base fuxi A15).',
-    },
-    {
-      id: 'init-2',
-      timestamp: formatTimeNow(),
-      level: 'warn',
-      module: 'HAL and BLOB',
-      message: 'Différence d’alignement détectée entre la cible (16 Ko) et la base (4 Ko).',
-    },
-  ]);
+  const [isSyncingTarget, setIsSyncingTarget] = useState(false);
+  const [isSyncingBase, setIsSyncingBase] = useState(false);
+  const [isFetchingTree, setIsFetchingTree] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
 
+  const [trials, setTrials] = useState<TrialRecord[]>([]);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [lastSuccess, setLastSuccess] = useState<TrialRecord | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const radar = useMemo(() => buildTargetRadar(target), [target]);
+
+  // Persist user's saved base profile & trials locally
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ keystore }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ profile }));
     } catch {
-      // Ignore storage quota issues
+      // ignore quota errors
     }
-  }, [keystore]);
+  }, [profile]);
 
-  const addLog = (level: LogEntry['level'], module: string, message: string) => {
-    setLogs((prev) => [
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: formatTimeNow(),
-        level,
-        module,
-        message,
-      },
-      ...prev.slice(0, 149),
-    ]);
-  };
+  // Recompute surgical plan whenever Target, Base ROM, Profile, or global options change
+  useEffect(() => {
+    setHits(
+      buildSurgicalPlan(target, profile, baseRom, {
+        includeDescription,
+        includeRomDeviceKeys,
+      })
+    );
+  }, [target, profile, baseRom, includeDescription, includeRomDeviceKeys]);
 
-  const recomputeAnalysis = (target: RomProject | null, base: RomProject | null) => {
-    if (!target || !base) {
-      setPropItems([]);
-      setHalIssues([]);
-      return;
-    }
-    setPropItems(diffBuildProps(target.rawBuildProps, base.rawBuildProps, buildPropConfig));
-    const vintfIssues =
-      base.rawVintfManifest && target.rawVintfMatrix
-        ? compareVintfManifestAndMatrix(base.rawVintfManifest, target.rawVintfMatrix)
-        : [];
-    setHalIssues([
-      ...vintfIssues,
-      ...(target.sourceType === 'demo' ? DEMO_EXTRA_HAL_ISSUES : []),
-    ]);
-  };
-
-  const handleLoadDemo = () => {
-    setTargetProject(DEMO_TARGET_PROJECT);
-    setBaseProject(DEMO_BASE_PROJECT);
-    setClusters(DEMO_SIGNING_CLUSTERS);
-    setApexTargets(DEMO_APEX_TARGETS);
-    setVbmetaTargets(DEMO_VBMETA_TARGETS);
-    setArtItems(DEMO_ART_ITEMS);
-    recomputeAnalysis(DEMO_TARGET_PROJECT, DEMO_BASE_PROJECT);
-    addLog('ok', 'Accueil', 'Jeu de démonstration MIO Kitchen chargé et analysé.');
-  };
-
-  const handleImportProject = (role: 'target' | 'base', project: RomProject) => {
-    const nextTarget = role === 'target' ? project : targetProject;
-    const nextBase = role === 'base' ? project : baseProject;
-    setTargetProject(nextTarget);
-    setBaseProject(nextBase);
-    setLastBuildApplyResult(null);
-
-    if (project.sourceType === 'mio-kitchen') {
-      if (role === 'target') {
-        setApexTargets(project.loadedApexTargets ?? []);
-        setArtItems(project.loadedArtItems ?? []);
-        setVbmetaTargets(
-          project.vbmetaImages.map((img, idx) => ({
-            id: `vb-${idx + 1}`,
-            fileName: img,
-            partition: img.includes('system')
-              ? 'system'
-              : img.includes('vendor')
-                ? 'vendor'
-                : 'super',
-            chainedPartitions: [],
-            currentFlags: 0,
-            targetFlags: 2,
-            backupPlanned: true,
-            status: 'pending',
-          }))
-        );
-        // Clear demo signing clusters until user diagnoses real APKs (or auto-scan finishes)
-        setClusters([]);
-      } else if (project.vbmetaImages.length > 0 && vbmetaTargets.length === 0) {
-        setVbmetaTargets(
-          project.vbmetaImages.map((img, idx) => ({
-            id: `vb-base-${idx + 1}`,
-            fileName: img,
-            partition: 'base',
-            chainedPartitions: [],
-            currentFlags: 0,
-            targetFlags: 2,
-            backupPlanned: true,
-            status: 'pending',
-          }))
-        );
-      }
-    }
-
-    recomputeAnalysis(nextTarget, nextBase);
-    if (nextTarget && nextBase) {
-      const diffs = diffBuildProps(nextTarget.rawBuildProps, nextBase.rawBuildProps, buildPropConfig);
-      const changed = diffs.filter((d) => d.status !== 'identical').length;
-      addLog(
-        changed > 0 ? 'ok' : 'warn',
-        'Build proper',
-        `Comparaison automatique : ${diffs.length} propriété(s) lue(s), ${changed} différence(s) entre ${nextTarget.name} et ${nextBase.name}.`
-      );
-    }
-  };
-
-  const handleDiagnoseBuildProp = async () => {
-    if (!targetProject || !baseProject) return;
-    setIsDiagBuildProp(true);
-    try {
-      const runner = window.myporterDesktop?.runEngine;
-      let tProj = targetProject;
-      let bProj = baseProject;
-      if (runner && tProj.sourceType === 'mio-kitchen') {
-        const res = await runner('mio-sync', tProj.path);
-        const parsed = JSON.parse(res.stdout) as {
-          rawBuildProps?: RomProject['rawBuildProps'];
-          buildPropPaths?: RomProject['buildPropPaths'];
-          totalPropKeys?: number;
-        };
-        tProj = {
-          ...tProj,
-          rawBuildProps: parsed.rawBuildProps ?? {},
-          buildPropPaths: parsed.buildPropPaths,
-          totalPropKeys: parsed.totalPropKeys ?? 0,
-        };
-        setTargetProject(tProj);
-      }
-      if (runner && bProj.sourceType === 'mio-kitchen') {
-        const res = await runner('mio-sync', bProj.path);
-        const parsed = JSON.parse(res.stdout) as {
-          rawBuildProps?: RomProject['rawBuildProps'];
-          buildPropPaths?: RomProject['buildPropPaths'];
-          totalPropKeys?: number;
-        };
-        bProj = {
-          ...bProj,
-          rawBuildProps: parsed.rawBuildProps ?? {},
-          buildPropPaths: parsed.buildPropPaths,
-          totalPropKeys: parsed.totalPropKeys ?? 0,
-        };
-        setBaseProject(bProj);
-      }
-      const nextItems = diffBuildProps(tProj.rawBuildProps, bProj.rawBuildProps, buildPropConfig);
-      setPropItems(nextItems);
-      const diffs = nextItems.filter((i) => i.status !== 'identical').length;
-      addLog(
-        nextItems.length > 0 ? 'ok' : 'warn',
-        'Build proper',
-        `Diagnostic terminé : ${nextItems.length} lignes analysées, ${diffs} différence(s) détectée(s).`
-      );
-    } catch (err) {
-      addLog('error', 'Build proper', `Échec du diagnostic : ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsDiagBuildProp(false);
-    }
-  };
-
-  const handleApplyBuildProp = async () => {
-    if (!targetProject || !baseProject) return;
-    const count = propItems.filter((i) => i.status !== 'identical' && i.decision === 'use_base').length;
-    const partitionsWithItems = Array.from(new Set(propItems.map((i) => i.partition))) as PartitionName[];
-    const filesMap: Record<string, string> = {};
-    for (const part of partitionsWithItems) {
-      filesMap[part] = serializeMergedBuildProp(
-        propItems,
-        part,
-        targetProject.rawBuildProps[part]
-      );
-    }
-    const { replacements, additions } = buildBuildPropPatchPayload(propItems);
-    const report = buildPropDiagnosticReport(propItems, targetProject.name, baseProject.name);
-
-    const parentDir = targetProject.path.replace(/\/[^/]+\/?$/, '');
-    const defaultOutDir = `${parentDir}/OUT_${targetProject.name}_sur_${baseProject.name}`;
-
-    if (window.myporterDesktop?.applyBuildProp && targetProject.sourceType === 'mio-kitchen') {
-      try {
-        const res = await window.myporterDesktop.applyBuildProp(
-          targetProject.path,
-          { replacements, additions, files: filesMap, report },
-          outputMode,
-          outputMode === 'out' ? defaultOutDir : undefined
-        );
-        const parsed = JSON.parse(res.stdout) as {
-          outputMode: OutputMode;
-          outputDir: string;
-          backupDir?: string | null;
-          writtenFiles: string[];
-          writtenCount: number;
-          changedKeys?: number;
-        };
-        setLastBuildApplyResult({ ...parsed, appliedAt: new Date().toISOString() });
-        setBuildPropConfig((prev) => ({
-          ...prev,
-          appliedAt: new Date().toISOString(),
-          appliedCount: parsed.changedKeys ?? count,
-        }));
-        addLog(
-          'ok',
-          'Build proper',
-          `${parsed.changedKeys ?? count} clé(s) modifiée(s) (format original 100 % préservé) · ${parsed.writtenCount} fichier(s) écrit(s) dans ${parsed.outputDir}.`
-        );
-        return;
-      } catch (err) {
-        addLog(
-          'error',
-          'Build proper',
-          `Impossible d’écrire les build.prop : ${err instanceof Error ? err.message : String(err)}`
-        );
-        return;
-      }
-    }
-
-    // Web preview fallback: download complete report
-    downloadTextFile('RAPPORT_BUILD_PROP.txt', report);
-    setBuildPropConfig((prev) => ({
-      ...prev,
-      appliedAt: new Date().toISOString(),
-      appliedCount: count,
-    }));
-    setLastBuildApplyResult({
-      outputMode: 'out',
-      outputDir: 'Téléchargement navigateur (RAPPORT_BUILD_PROP.txt)',
-      writtenFiles: ['RAPPORT_BUILD_PROP.txt'],
-      writtenCount: 1,
-      appliedAt: new Date().toISOString(),
-    });
-    addLog('ok', 'Build proper', `Configuration enregistrée (${count} propriété(s) Base sélectionnées).`);
-  };
-
-  const handleDiagnoseHal = async () => {
-    if (!targetProject || !baseProject) return;
-    setIsDiagHal(true);
-    try {
-      const runner = window.myporterDesktop?.runEngine;
-      if (runner && targetProject.sourceType === 'mio-kitchen' && baseProject.sourceType === 'mio-kitchen') {
-        const res = await runner('diag-hal', targetProject.path, ['--base', baseProject.path]);
-        const parsed = JSON.parse(res.stdout) as {
-          issues?: HalIssue[];
-          baseSoCount?: number;
-          targetSoCount?: number;
-          missingSoCount?: number;
-          baseOverlaysCount?: number;
-          vintfBaseCount?: number;
-          vintfTargetCount?: number;
-          missingVintfCount?: number;
-          baseElf?: { checked?: number };
-          targetElf?: { checked?: number };
-        };
-        setHalIssues(parsed.issues ?? []);
-        setHalDiagSummary({
-          baseSoCount: parsed.baseSoCount ?? 0,
-          targetSoCount: parsed.targetSoCount ?? 0,
-          missingSoCount: parsed.missingSoCount ?? 0,
-          baseOverlaysCount: parsed.baseOverlaysCount ?? 0,
-          vintfBaseCount: parsed.vintfBaseCount ?? 0,
-          vintfTargetCount: parsed.vintfTargetCount ?? 0,
-          missingVintfCount: parsed.missingVintfCount ?? 0,
-          elfCheckedBase: parsed.baseElf?.checked ?? 0,
-          elfCheckedTarget: parsed.targetElf?.checked ?? 0,
-        });
-        setHalConfig((prev) => ({ ...prev, lastScannedAt: new Date().toISOString() }));
-        addLog(
-          'ok',
-          'HAL and BLOB',
-          `Diagnostic réel terminé : ${(parsed.issues ?? []).length} constat(s) · ${parsed.missingSoCount ?? 0} .so manquante(s) · ${parsed.baseOverlaysCount ?? 0} overlay(s) Base absents · ${parsed.missingVintfCount ?? 0} écart(s) VINTF.`
-        );
-      } else {
-        recomputeAnalysis(targetProject, baseProject);
-        setHalConfig((prev) => ({ ...prev, lastScannedAt: new Date().toISOString() }));
-        addLog('ok', 'HAL and BLOB', 'Scan ELF, VINTF et overlays RRO actualisé.');
-      }
-    } catch (err) {
-      addLog('error', 'HAL and BLOB', `Échec diagnostic HAL : ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsDiagHal(false);
-    }
-  };
-
-  const handleApplyHalPatches = async () => {
-    if (!targetProject || !baseProject) return;
-    const toPatch = halIssues.filter((i) => i.status === 'pending');
-    if (toPatch.length === 0) {
-      addLog('info', 'HAL and BLOB', 'Aucun patch en attente à appliquer.');
-      return;
-    }
-    setIsApplyingHal(true);
-    const parentDir = targetProject.path.replace(/\/[^/]+\/?$/, '');
-    const defaultOutDir = `${parentDir}/OUT_${targetProject.name}_sur_${baseProject.name}`;
-    try {
-      if (
-        window.myporterDesktop?.applyHalPatches &&
-        targetProject.sourceType === 'mio-kitchen' &&
-        baseProject.sourceType === 'mio-kitchen'
-      ) {
-        const res = await window.myporterDesktop.applyHalPatches(
-          targetProject.path,
-          baseProject.path,
-          toPatch,
-          outputMode,
-          outputMode === 'out' ? defaultOutDir : undefined
-        );
-        const parsed = JSON.parse(res.stdout) as {
-          outputMode: OutputMode;
-          outputDir: string;
-          backupDir?: string | null;
-          appliedCount?: number;
-          writtenFiles?: string[];
-          writtenCount?: number;
-        };
-        setLastHalApplyResult({
-          outputMode: parsed.outputMode,
-          outputDir: parsed.outputDir,
-          backupDir: parsed.backupDir,
-          writtenFiles: parsed.writtenFiles ?? [],
-          writtenCount: parsed.writtenCount ?? 0,
-          appliedAt: new Date().toISOString(),
-        });
-        setHalIssues((prev) =>
-          prev.map((i) => (i.status === 'pending' ? { ...i, status: 'patched' } : i))
-        );
-        addLog(
-          'ok',
-          'HAL and BLOB',
-          `${parsed.appliedCount ?? 0} patch(s) réel(s) appliqué(s) dans ${parsed.outputDir} (config/ mis à jour).`
-        );
-        return;
-      }
-      setHalIssues((prev) =>
-        prev.map((i) => (i.status === 'pending' ? { ...i, status: 'patched' } : i))
-      );
-      setLastHalApplyResult({
-        outputMode: 'out',
-        outputDir: 'Aperçu navigateur (aucun fichier écrit hors bureau Ubuntu)',
-        writtenFiles: [],
-        writtenCount: toPatch.length,
-        appliedAt: new Date().toISOString(),
-      });
-      addLog('ok', 'HAL and BLOB', `${toPatch.length} patch(s) marqués prêts.`);
-    } catch (err) {
-      addLog('error', 'HAL and BLOB', `Échec application patchs HAL : ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsApplyingHal(false);
-    }
-  };
-
-  const handleDiagnoseSigner = async () => {
-    if (!targetProject) return;
-    setIsDiagSigner(true);
-    try {
-      const runner = window.myporterDesktop?.runEngine;
-      if (runner && targetProject.sourceType === 'mio-kitchen') {
-        const args = baseProject?.sourceType === 'mio-kitchen' ? ['--base', baseProject.path] : [];
-        const res = await runner('diag-signer', targetProject.path, args);
-        const parsed = JSON.parse(res.stdout) as {
-          scannedArchives?: number;
-          truncated?: boolean;
-          keyGroupsFound?: number;
-          trustChainGroups?: number;
-          standaloneGroups?: number;
-          vendorCollisionCount?: number;
-          macSignaturesFound?: number;
-          clusters?: SigningCluster[];
-        };
-        setClusters(parsed.clusters ?? []);
-        setSignerDiagSummary({
-          scannedArchives: parsed.scannedArchives ?? 0,
-          truncated: parsed.truncated,
-          keyGroupsFound: parsed.keyGroupsFound ?? 0,
-          trustChainGroups: parsed.trustChainGroups ?? 0,
-          standaloneGroups: parsed.standaloneGroups ?? 0,
-          vendorCollisionCount: parsed.vendorCollisionCount ?? 0,
-          macSignaturesFound: parsed.macSignaturesFound ?? 0,
-        });
-        addLog(
-          'ok',
-          'Atomic signer',
-          `Diagnostic chaîne de confiance : ${parsed.scannedArchives ?? 0} APK/JAR analysés · ${parsed.trustChainGroups ?? 0} groupe(s) à re-signer · ${parsed.standaloneGroups ?? 0} hors chaîne (préservés) · ${parsed.macSignaturesFound ?? 0} signature(s) mac_permissions.`
-        );
-      } else {
-        addLog(
-          'info',
-          'Atomic signer',
-          `${clusters.length} groupe(s) de clés déjà détecté(s) dans le projet actif.`
-        );
-      }
-    } catch (err) {
-      addLog('error', 'Atomic signer', `Échec diagnostic des clés : ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsDiagSigner(false);
-    }
-  };
-
-  const handleRunAtomicSign = async () => {
-    if (!targetProject || !keystore) return;
-    setIsSigning(true);
-    const parentDir = targetProject.path.replace(/\/[^/]+\/?$/, '');
-    const defaultOutDir = `${parentDir}/OUT_${targetProject.name}_sur_${baseProject?.name ?? 'BASE'}`;
-    try {
-      if (window.myporterDesktop?.runAtomicSign && targetProject.sourceType === 'mio-kitchen') {
-        const res = await window.myporterDesktop.runAtomicSign(
-          targetProject.path,
-          baseProject?.sourceType === 'mio-kitchen' ? baseProject.path : '',
-          {
-            clusters,
-            bundleName: keystore.bundleName,
-            enableZipalign16k: signerConfig.enableZipalign16k,
-            patchMacPermissions: signerConfig.patchMacPermissions,
-            patchAllVbmeta: signerConfig.patchAllVbmeta,
-            parallelWorkers: signerConfig.parallelWorkers,
-          },
-          outputMode,
-          outputMode === 'out' ? defaultOutDir : undefined
-        );
-        const parsed = JSON.parse(res.stdout) as SignerApplyResult;
-        setLastSignerApplyResult(parsed);
-        if (parsed.status === 'tools-missing') {
-          addLog('error', 'Atomic signer', parsed.error || 'Outils de signature hors-ligne manquants.');
-          return;
-        }
-        setVbmetaTargets((prev) =>
-          parsed.vbmetaPatched > 0 ? prev.map((v) => ({ ...v, status: 'patched' })) : prev
-        );
-        setSignerConfig((prev) => ({ ...prev, lastSignedAt: new Date().toISOString() }));
-        addLog(
-          parsed.signedFailed === 0 ? 'ok' : 'warn',
-          'Atomic signer',
-          `${parsed.signedOk} archive(s) re-signée(s), ${parsed.preservedCount} préservée(s) (hors chaîne), ${parsed.macReplacements} empreinte(s) mac_permissions.xml patchée(s) -> ${parsed.outputDir}.`
-        );
-        return;
-      }
-      // Browser preview fallback (honest!)
-      setLastSignerApplyResult({
-        status: 'preview',
-        outputMode: 'out',
-        outputDir: 'Aperçu navigateur (lancez MyPorter Ubuntu pour re-signer réellement vos APK/JAR)',
-        signedOk: 0,
-        signedFailed: 0,
-        preservedCount: clusters.filter((c) => c.resolution === 'preserve_original').reduce((s, c) => s + c.packages.length, 0),
-        macReplacements: 0,
-        vbmetaPatched: 0,
-      });
-      addLog('info', 'Atomic signer', 'Aperçu navigateur : la signature réelle APK/JAR/APEX/VBMeta s’exécute dans l’app Ubuntu.');
-    } catch (err) {
-      addLog('error', 'Atomic signer', `Échec Atomic Sign : ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsSigning(false);
-    }
-  };
-
-  const handleDiagnoseArt = async () => {
-    if (!targetProject) return;
-    setIsDiagArt(true);
-    try {
-      const runner = window.myporterDesktop?.runEngine;
-      if (runner && targetProject.sourceType === 'mio-kitchen') {
-        const res = await runner('mio-sync', targetProject.path);
-        const parsed = JSON.parse(res.stdout) as { artItems?: ArtCacheItem[] };
-        const found = parsed.artItems ?? [];
-        setArtItems(applyArtStrategy(found, artConfig.strategy, artConfig.preserveBaseProfiles));
-        addLog('ok', 'art_regenerator', `Diagnostic ART terminé : ${found.length} fichier(s) .odex/.vdex/.art/.prof/.dm détecté(s).`);
-      } else {
-        addLog('info', 'art_regenerator', `${artItems.length} artefact(s) ART recensé(s).`);
-      }
-    } catch (err) {
-      addLog('error', 'art_regenerator', `Échec diagnostic ART : ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsDiagArt(false);
-    }
-  };
-
-  const handleOpenFolder = (dirPath: string) => {
-    if (window.myporterDesktop?.openPath) {
-      void window.myporterDesktop.openPath(dirPath);
-    }
-  };
-
-  const handleClearProject = (role: 'target' | 'base') => {
-    const nextTarget = role === 'target' ? null : targetProject;
-    const nextBase = role === 'base' ? null : baseProject;
-    setTargetProject(nextTarget);
-    setBaseProject(nextBase);
-    recomputeAnalysis(nextTarget, nextBase);
-    addLog('info', 'Accueil', `Projet ${role === 'target' ? 'Cible' : 'Base'} retiré.`);
-  };
-
-  const hasProjects = Boolean(targetProject && baseProject);
-
-  const sdkRegressions = useMemo(() => detectSdkRegression(propItems), [propItems]);
-  const sharedUidConflicts = useMemo(() => detectSharedUidConflicts(clusters), [clusters]);
-  const openHalIssuesCount = useMemo(
-    () => halIssues.filter((i) => i.status === 'pending').length,
-    [halIssues]
+  const activeModificationsCount = useMemo(
+    () => buildPatchPayload(hits).changedKeysList.length,
+    [hits]
   );
 
-  const blockingReasons = useMemo(() => {
-    const reasons: string[] = [];
-    const buildEnabled = pipelineSteps.find((s) => s.id === 'build_prop')?.enabled;
-    const atomicEnabled = pipelineSteps.find((s) => s.id === 'atomic_sign')?.enabled;
-    if (buildEnabled && sdkRegressions.length > 0) {
-      reasons.push(
-        `Régression SDK/API dans Build proper (${sdkRegressions.map((r) => r.key).join(', ')}).`
-      );
-    }
-    if (atomicEnabled && !keystore) {
-      reasons.push('Aucun trousseau .key chargé dans Atomic signer.');
-    }
-    if (atomicEnabled && sharedUidConflicts.length > 0) {
-      reasons.push('Conflit sharedUserId non résolu avec le vendor de BASE.');
-    }
-    return reasons;
-  }, [pipelineSteps, sdkRegressions, keystore, sharedUidConflicts]);
-
-  const configReadiness: Record<PipelineTaskId, { ready: boolean; summary: string }> = {
-    build_prop: {
-      ready: hasProjects && sdkRegressions.length === 0,
-      summary: `${buildPropConfig.mode === 'auto' ? 'Auto' : 'Manuel'} · ${propItems.filter((i) => i.decision === 'use_base').length} clé(s) Base · API protégée`,
-    },
-    hal_blob: {
-      ready: hasProjects,
-      summary: `${halIssues.filter((i) => i.status === 'patched').length}/${halIssues.length} écart(s) patché(s) · VINTF + ELF 16 Ko`,
-    },
-    sign: {
-      ready: Boolean(keystore),
-      summary: `${clusters.length} cluster(s) · zipalign -P ${signerConfig.enableZipalign16k ? '16' : '4'} · v1/v2/v3`,
-    },
-    atomic_sign: {
-      ready: Boolean(keystore) && sharedUidConflicts.length === 0,
-      summary: `${keystore ? keystore.fileName : 'Aucun .key'} · ${apexTargets.filter((a) => a.action !== 'skip').length} APEX · ${vbmetaTargets.length} VBMeta`,
-    },
-    art_generator: {
-      ready: hasProjects,
-      summary: `${artConfig.strategy === 'safe_clean' ? 'Safe-clean' : 'dex2oat assisté'} · profils ${artConfig.preserveBaseProfiles ? 'conservés' : 'reconstruits'}`,
-    },
+  const notify = (msg: string) => {
+    setStatusNotice(msg);
+    setLastError(null);
+    window.setTimeout(() => {
+      setStatusNotice((prev) => (prev === msg ? null : prev));
+    }, 4500);
   };
 
-  const handleTogglePipelineStep = (id: PipelineTaskId) => {
-    setPipelineSteps((prev) =>
-      prev.map((step) => (step.id === id ? { ...step, enabled: !step.enabled } : step))
-    );
+  const handlePickTargetDir = async () => {
+    if (!window.myporterDesktop) return;
+    const dir = await window.myporterDesktop.pickDirectory('Sélectionner le projet MIO Kitchen Cible');
+    if (!dir) return;
+    setIsSyncingTarget(true);
+    setLastError(null);
+    try {
+      const res = await window.myporterDesktop.runEngine('mio-sync', dir);
+      const parsed = JSON.parse(res.stdout) as {
+        projectName?: string;
+        projectPath?: string;
+        rawBuildProps?: Partial<Record<TargetPartitionName, string>>;
+        buildPropPaths?: Partial<Record<TargetPartitionName, string>>;
+      };
+      setTarget({
+        id: `mio-${Date.now()}`,
+        name: parsed.projectName || dir.split('/').pop() || 'Projet Cible',
+        path: parsed.projectPath || dir,
+        sourceType: 'mio-kitchen',
+        rawBuildProps: parsed.rawBuildProps ?? {},
+        buildPropPaths: parsed.buildPropPaths ?? {},
+        importedAt: new Date().toISOString(),
+      });
+      setLastSuccess(null);
+      notify(`Projet cible chargé : ${parsed.projectName || dir}`);
+    } catch (err) {
+      setLastError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSyncingTarget(false);
+    }
   };
 
-  const handleExecutePipeline = async () => {
-    if (!hasProjects || isExecuting || blockingReasons.length > 0) return;
-    setIsExecuting(true);
-    const snapshotLabel = `run_${new Date().toISOString().replace(/[:.]/g, '-')}`;
-    setBackup({
-      id: snapshotLabel,
-      createdAt: new Date().toISOString(),
-      label: snapshotLabel,
-      filesProtected: [
-        'config/system_fs_config',
-        'config/system_file_contexts',
-        'system/build.prop',
-        'vbmeta.img',
-      ],
-      checksumCount: 14,
-      restorable: true,
+  const handleImportTargetFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const rawBuildProps: Partial<Record<TargetPartitionName, string>> = {};
+    const buildPropPaths: Partial<Record<TargetPartitionName, string>> = {};
+    for (const file of Array.from(files)) {
+      const text = await file.text();
+      const detected = detectPartitionSmart(file.name, text);
+      if (TARGET_PARTITIONS.includes(detected as TargetPartitionName)) {
+        const part = detected as TargetPartitionName;
+        rawBuildProps[part] = text;
+        buildPropPaths[part] = file.name;
+      }
+    }
+    if (Object.keys(rawBuildProps).length === 0) {
+      setLastError('Aucun fichier build.prop compatible détecté.');
+      return;
+    }
+    setTarget({
+      id: `files-${Date.now()}`,
+      name: `${Object.keys(rawBuildProps).length} fichier(s) build.prop importé(s)`,
+      path: Array.from(files).map((f) => f.name).join(', '),
+      sourceType: 'files',
+      rawBuildProps,
+      buildPropPaths,
+      importedAt: new Date().toISOString(),
     });
-    addLog('info', 'All in one', `Sauvegarde atomique créée (${snapshotLabel}).`);
+    setLastSuccess(null);
+    notify(`Cible importée (${Object.keys(rawBuildProps).join(', ')}).`);
+  };
 
-    setPipelineSteps((prev) =>
-      prev.map((s) => ({
-        ...s,
-        status: s.enabled ? 'idle' : 'skipped',
-        progress: 0,
-      }))
+  const handlePickBaseDir = async () => {
+    if (!window.myporterDesktop) return;
+    const dir = await window.myporterDesktop.pickDirectory('Sélectionner la ROM de Base (MIO Kitchen)');
+    if (!dir) return;
+    setIsSyncingBase(true);
+    setLastError(null);
+    try {
+      const res = await window.myporterDesktop.runEngine('mio-sync', dir);
+      const parsed = JSON.parse(res.stdout) as {
+        projectName?: string;
+        projectPath?: string;
+        rawBuildProps?: Partial<Record<PartitionName, string>>;
+        buildPropPaths?: Partial<Record<PartitionName, string>>;
+      };
+      setBaseRom({
+        id: `base-${Date.now()}`,
+        name: parsed.projectName || dir.split('/').pop() || 'ROM de Base',
+        path: parsed.projectPath || dir,
+        sourceType: 'mio-kitchen',
+        rawBuildProps: parsed.rawBuildProps ?? {},
+        buildPropPaths: parsed.buildPropPaths ?? {},
+        importedAt: new Date().toISOString(),
+      });
+      notify(`ROM de base chargée : ${parsed.projectName || dir}`);
+    } catch (err) {
+      setLastError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSyncingBase(false);
+    }
+  };
+
+  const handleImportBaseFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const rawBuildProps: Partial<Record<PartitionName, string>> = {};
+    const buildPropPaths: Partial<Record<PartitionName, string>> = {};
+    for (const file of Array.from(files)) {
+      const text = await file.text();
+      const part = detectPartitionSmart(file.name, text);
+      rawBuildProps[part] = text;
+      buildPropPaths[part] = file.name;
+    }
+    setBaseRom({
+      id: `base-files-${Date.now()}`,
+      name: `${Object.keys(rawBuildProps).length} build.prop de base`,
+      path: Array.from(files).map((f) => f.name).join(', '),
+      sourceType: 'files',
+      rawBuildProps,
+      buildPropPaths,
+      importedAt: new Date().toISOString(),
+    });
+    notify(`ROM de base importée (${Object.keys(rawBuildProps).join(', ')}).`);
+  };
+
+  const handleFetchGithubTree = async (url: string) => {
+    setIsFetchingTree(true);
+    setLastError(null);
+    try {
+      const fetched = await fetchGithubDeviceTree(url);
+      setProfile(fetched);
+      notify(`Device Tree chargé : ${fetched.model} (${fetched.codename}).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLastError(`Lecture GitHub impossible : ${msg}`);
+    } finally {
+      setIsFetchingTree(false);
+    }
+  };
+
+  const handleImportLocalTreeFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const fileMap: Record<string, string> = {};
+    for (const f of Array.from(files)) {
+      fileMap[f.name] = await f.text();
+    }
+    const extracted = extractDeviceTreeFromFiles(fileMap, {
+      sourceType: 'local-tree',
+      sourceLabel: `Fichiers locaux (${Object.keys(fileMap).length})`,
+    });
+    setProfile(extracted);
+    notify(`Device Tree local analysé : ${extracted.model} (${extracted.codename}).`);
+  };
+
+  const handleToggleHit = (id: string) => {
+    setHits((prev) =>
+      prev.map((h) => (h.id === id && !h.locked ? { ...h, enabled: !h.enabled } : h))
     );
+  };
 
-    const enabledIds = pipelineSteps.filter((s) => s.enabled).map((s) => s.id);
-    for (const id of enabledIds) {
-      setPipelineSteps((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, status: 'running', progress: 35 } : s))
-      );
-      await new Promise((r) => setTimeout(r, 240));
-      setPipelineSteps((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, status: 'running', progress: 80 } : s))
-      );
-      await new Promise((r) => setTimeout(r, 220));
+  const handleUpdateHitValue = (id: string, value: string) => {
+    setHits((prev) =>
+      prev.map((h) => (h.id === id && !h.locked ? { ...h, customValue: value } : h))
+    );
+  };
 
-      if (id === 'build_prop') {
-        const adopted = propItems.filter((i) => i.decision === 'use_base').length;
-        setBuildPropConfig((prev) => ({
-          ...prev,
-          appliedAt: new Date().toISOString(),
-          appliedCount: adopted,
-        }));
-        addLog('ok', 'Build proper', `Fusion appliquée (${adopted} propriété(s) Base adoptées, clés API verrouillées).`);
-      } else if (id === 'hal_blob') {
-        setHalIssues((prev) =>
-          prev.map((i) => (i.status === 'pending' ? { ...i, status: 'patched' } : i))
+  const handleEnableZone = (zone: PropZone, enabled: boolean) => {
+    setHits((prev) =>
+      prev.map((h) => (h.zone === zone && !h.locked ? { ...h, enabled } : h))
+    );
+  };
+
+  const handleApply = async () => {
+    setIsApplying(true);
+    setLastError(null);
+    const { replacements, additions, changedKeysList } = buildPatchPayload(hits);
+    const report = buildDiagnosticReport(target, radar, profile, hits);
+    const touchedParts = Array.from(
+      new Set([...Object.keys(replacements), ...Object.keys(additions)])
+    ) as TargetPartitionName[];
+
+    try {
+      if (isDesktop && target.sourceType === 'mio-kitchen' && window.myporterDesktop) {
+        const defaultOut = target.path.replace(/\/+$/, '') + '_OUT';
+        const res = await window.myporterDesktop.applyBuildProp(
+          target.path,
+          { replacements, additions, files: {}, report },
+          outputMode,
+          outputMode === 'out' ? defaultOut : undefined
         );
-        addLog('ok', 'HAL and BLOB', 'Patchs VINTF, dépendances .so et overlays appliqués.');
-      } else if (id === 'sign') {
-        addLog('ok', 'Signe', 'Alignement zipalign -P 16 et vérification des certificats terminés.');
-      } else if (id === 'atomic_sign') {
-        setApexTargets((prev) =>
-          prev.map((a) =>
-            a.action === 'resign_payload_and_envelope' ? { ...a, status: 'signed' } : a
-          )
-        );
-        setVbmetaTargets((prev) => prev.map((v) => ({ ...v, status: 'patched' })));
-        setSignerConfig((prev) => ({ ...prev, lastSignedAt: new Date().toISOString() }));
-        addLog('ok', 'Atomic signer', 'APK/JAR clusterisés, APEX/CAPEX, mac_permissions.xml et vbmeta*.img traités.');
-      } else if (id === 'art_generator') {
-        setArtConfig((prev) => ({ ...prev, lastRunAt: new Date().toISOString() }));
-        addLog(
-          'ok',
-          'art_regenerator',
-          artConfig.strategy === 'safe_clean'
-            ? 'Caches ART incompatibles nettoyés (profils .prof/.dm préservés).'
-            : 'Plan dex2oat assisté exécuté.'
-        );
+        const parsed = JSON.parse(res.stdout) as {
+          outputDir: string;
+          backupDir?: string | null;
+          changedKeys?: number;
+        };
+        const record: TrialRecord = {
+          id: `trial-${Date.now()}`,
+          label: `Essai ${trials.length + 1} · ${profile.codename}`,
+          createdAt: new Date().toISOString(),
+          outputMode,
+          outputDir: parsed.outputDir,
+          backupDir: parsed.backupDir ?? null,
+          changedCount: parsed.changedKeys ?? changedKeysList.length,
+          changedKeys: changedKeysList,
+          partitions: touchedParts,
+          baseLabel: `${profile.brand} ${profile.model} (${profile.codename})`,
+        };
+        setLastSuccess(record);
+        setTrials((prev) => [record, ...prev]);
+        notify(`${record.changedCount} ligne(s) écrites dans ${parsed.outputDir}`);
+        return;
       }
 
-      setPipelineSteps((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, status: 'done', progress: 100 } : s))
-      );
-    }
+      // Browser mode: download each modified partition preserving 100% original format
+      for (const part of touchedParts) {
+        const orig = target.rawBuildProps[part] ?? '';
+        const patched = patchBuildPropContentExact(
+          orig,
+          replacements[part] ?? {},
+          additions[part] ?? {}
+        );
+        downloadTextFile(`${part}_build.prop`, patched);
+      }
+      downloadTextFile('RAPPORT_BUILD_PROP.txt', report);
 
-    setIsExecuting(false);
-    addLog('ok', 'All in one', 'Portage terminé sans erreur. Sauvegarde prête pour rollback si besoin.');
+      const record: TrialRecord = {
+        id: `trial-${Date.now()}`,
+        label: `Essai ${trials.length + 1} · ${profile.codename}`,
+        createdAt: new Date().toISOString(),
+        outputMode: 'out',
+        outputDir: `Téléchargements navigateur (${touchedParts.map((p) => `${p}_build.prop`).join(', ')})`,
+        changedCount: changedKeysList.length,
+        changedKeys: changedKeysList,
+        partitions: touchedParts,
+        baseLabel: `${profile.brand} ${profile.model} (${profile.codename})`,
+      };
+      setLastSuccess(record);
+      setTrials((prev) => [record, ...prev]);
+      notify(`${changedKeysList.length} ligne(s) exportée(s) au format original exact.`);
+    } catch (err) {
+      setLastError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsApplying(false);
+    }
   };
 
-  const handleRollback = () => {
-    setHalIssues((prev) => prev.map((i) => ({ ...i, status: 'pending' })));
-    setApexTargets((prev) => prev.map((a) => ({ ...a, status: 'ready' })));
-    setVbmetaTargets((prev) => prev.map((v) => ({ ...v, status: 'pending' })));
-    setPipelineSteps((prev) => prev.map((s) => ({ ...s, status: 'idle', progress: 0 })));
-    addLog('warn', 'Système', `Rollback restauré depuis ${backup?.label ?? 'la sauvegarde'}.`);
+  const handleRestoreTrial = async (trial: TrialRecord) => {
+    if (!trial.backupDir || !window.myporterDesktop?.restoreBuildPropBackup) return;
+    setLastError(null);
+    try {
+      await window.myporterDesktop.restoreBuildPropBackup(target.path, trial.backupDir);
+      notify(`Sauvegarde restaurée depuis ${trial.backupDir}`);
+      if (target.sourceType === 'mio-kitchen') {
+        const res = await window.myporterDesktop.runEngine('mio-sync', target.path);
+        const parsed = JSON.parse(res.stdout) as {
+          rawBuildProps?: Partial<Record<TargetPartitionName, string>>;
+        };
+        setTarget((prev) => ({
+          ...prev,
+          rawBuildProps: parsed.rawBuildProps ?? prev.rawBuildProps,
+        }));
+      }
+    } catch (err) {
+      setLastError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const navItems: Array<{
+    id: StepId;
+    label: string;
+    subtitle: string;
+    icon: typeof FolderGit2;
+  }> = [
+    {
+      id: 'sources',
+      label: '1. Sources',
+      subtitle: 'Cible, Base & Tree',
+      icon: FolderGit2,
+    },
+    {
+      id: 'plan',
+      label: '2. Plan chirurgical',
+      subtitle: `${activeModificationsCount} actif(s)`,
+      icon: SlidersHorizontal,
+    },
+    {
+      id: 'diff',
+      label: '3. Diff & Sortie',
+      subtitle: 'Aperçu & export',
+      icon: FileDiff,
+    },
+  ];
+
+  const stepLabels: Record<StepId, string> = {
+    sources: 'Sources',
+    plan: 'Plan chirurgical',
+    diff: 'Diff & Sortie',
   };
 
   return (
-    <div className="min-h-screen flex bg-[#F4F5F7] text-[#111827]">
-      <Sidebar
-        activeModule={activeModule}
-        onSelect={setActiveModule}
-        targetProject={targetProject}
-        baseProject={baseProject}
-        openIssuesCount={openHalIssuesCount}
-        mobileOpen={mobileNavOpen}
-        onCloseMobile={() => setMobileNavOpen(false)}
-      />
+    <div className="min-h-screen bg-[#F4F5F7] text-[#111827] flex">
+      {/* Mobile overlay */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/25 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
 
+      {/* Clean focused desktop sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-64 bg-white border-r border-[#E5E7EB] flex flex-col justify-between transition-transform lg:static lg:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="p-5 space-y-8">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="h-8 w-8 rounded-lg bg-[#2563EB] text-white text-[13px] font-semibold flex items-center justify-center">
+                MP
+              </div>
+              <div>
+                <div className="text-[15px] font-semibold tracking-tight text-[#111827] leading-tight">
+                  MyPorter
+                </div>
+                <div className="text-[11.5px] text-[#6B7280] leading-tight">
+                  Éditeur build.prop
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="lg:hidden p-1.5 text-[#6B7280] hover:text-[#111827]"
+              aria-label="Fermer le menu"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          <nav aria-label="Étapes de portage" className="space-y-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = step === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setStep(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left cursor-pointer ${
+                    active
+                      ? 'bg-[#EFF6FF] text-[#1D4ED8]'
+                      : 'text-[#374151] hover:bg-[#F3F4F6]'
+                  }`}
+                >
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${
+                      active ? 'text-[#2563EB]' : 'text-[#6B7280]'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-medium truncate">
+                      {item.label}
+                    </div>
+                    <div className="text-[11.5px] text-[#6B7280] truncate">
+                      {item.subtitle}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="p-5 border-t border-[#F0F1F3] space-y-2 text-[12px]">
+          <div className="font-medium text-[#6B7280]">Portage actif</div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[#6B7280]">Cible</span>
+            <span className="font-mono text-[#111827] truncate">
+              {radar.detectedCodename ?? '—'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[#6B7280]">Base</span>
+            <span className="font-mono text-[#2563EB] truncate">
+              {profile.codename}
+            </span>
+          </div>
+          <div className="pt-1 text-[11.5px] text-[#9CA3AF]">
+            Format original 100 % préservé
+          </div>
+        </div>
+      </aside>
+
+      {/* Main workspace */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-14 flex items-center justify-between gap-4 px-5 lg:px-8 bg-[#F4F5F7]/90 backdrop-blur-md border-b border-[#E5E7EB]">
+        <header className="h-14 bg-white border-b border-[#E5E7EB] px-5 lg:px-8 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Ouvrir le menu de navigation"
-              className="lg:hidden rounded-lg p-1.5 text-[#374151] hover:bg-[#E5E7EB]/60"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-1.5 -ml-1.5 text-[#4B5563] hover:text-[#111827]"
+              aria-label="Ouvrir le menu"
             >
               <Menu className="h-5 w-5" />
             </button>
-            <div className="flex items-center gap-2 text-[13.5px] min-w-0">
-              <span className="text-[#6B7280] whitespace-nowrap shrink-0">MyPorter</span>
-              <span aria-hidden="true" className="text-[#9CA3AF]">
-                /
-              </span>
-              <span className="font-semibold text-[#111827] truncate">
-                {MODULE_TITLES[activeModule]}
-              </span>
+            <div className="text-[13.5px] text-[#6B7280] truncate">
+              <span>MyPorter</span>
+              <span aria-hidden="true" className="mx-2 text-[#D1D5DB]">/</span>
+              <span className="font-medium text-[#111827]">{stepLabels[step]}</span>
             </div>
           </div>
 
-          <div className="text-[12px] text-[#6B7280] whitespace-nowrap shrink-0 hidden sm:block">
-            {targetProject && baseProject
-              ? `${targetProject.deviceCodename} (A${targetProject.androidVersion}) · Base ${baseProject.deviceCodename}`
-              : 'Aucun projet chargé'}
+          <div className="text-[12.5px] text-[#6B7280] font-mono whitespace-nowrap">
+            {radar.detectedCodename ?? 'cible'} → {profile.codename}
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1220px] mx-auto px-5 lg:px-8 py-7">
-          {activeModule === 'accueil' && (
-            <HomeView
-              targetProject={targetProject}
-              baseProject={baseProject}
-              onLoadDemo={handleLoadDemo}
-              onImportProject={handleImportProject}
-              onClearProject={handleClearProject}
-              onNavigate={setActiveModule}
-              onLog={addLog}
-            />
-          )}
+        <main className="flex-1 overflow-y-auto px-5 py-7 lg:px-8 lg:py-8">
+          <div className="max-w-6xl mx-auto space-y-6">
+            {statusNotice && (
+              <div className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-2.5 text-[13px] text-[#166534]">
+                {statusNotice}
+              </div>
+            )}
 
-          {activeModule === 'all-in-one' && (
-            <AllInOneView
-              steps={pipelineSteps}
-              onToggleStep={handleTogglePipelineStep}
-              onExecute={() => void handleExecutePipeline()}
-              onRollback={handleRollback}
-              isExecuting={isExecuting}
-              hasProjects={hasProjects}
-              blockingReasons={blockingReasons}
-              configReadiness={configReadiness}
-              logs={logs}
-              backup={backup}
-              onNavigate={setActiveModule}
-            />
-          )}
+            {step === 'sources' && (
+              <SourcesView
+                target={target}
+                radar={radar}
+                baseRom={baseRom}
+                profile={profile}
+                isDesktop={isDesktop}
+                isFetchingTree={isFetchingTree}
+                isSyncingTarget={isSyncingTarget}
+                isSyncingBase={isSyncingBase}
+                onPickTargetDir={handlePickTargetDir}
+                onImportTargetFiles={handleImportTargetFiles}
+                onResetTargetPreset={() => {
+                  setTarget(PRELOADED_TARGET_RAPHAEL);
+                  setLastSuccess(null);
+                  notify('Exemple réel Lunaris raphael rechargé.');
+                }}
+                onPickBaseDir={handlePickBaseDir}
+                onImportBaseFiles={handleImportBaseFiles}
+                onClearBaseRom={() => {
+                  setBaseRom(null);
+                  notify('ROM de base retirée.');
+                }}
+                onFetchGithubTree={handleFetchGithubTree}
+                onImportLocalTreeFiles={handleImportLocalTreeFiles}
+                onUpdateProfile={(patch) =>
+                  setProfile((prev) => ({
+                    ...prev,
+                    ...patch,
+                    updatedAt: new Date().toISOString(),
+                  }))
+                }
+                onLoadProfileJson={(p) => {
+                  setProfile(p);
+                  notify(`Fiche chargée : ${p.model} (${p.codename}).`);
+                }}
+                onResetTucanaPreset={() => {
+                  setProfile(TUCANA_DEVICE_PROFILE);
+                  notify('Profil vérifié Xiaomi Mi Note 10 (tucana) chargé.');
+                }}
+                onContinue={() => setStep('plan')}
+              />
+            )}
 
-          {activeModule === 'build-proper' && (
-            <BuildProperView
-              items={propItems}
-              config={buildPropConfig}
-              hasProjects={hasProjects}
-              targetName={targetProject?.name}
-              baseName={baseProject?.name}
-              outputMode={outputMode}
-              onChangeOutputMode={setOutputMode}
-              lastApplyResult={lastBuildApplyResult}
-              onDiagnose={() => void handleDiagnoseBuildProp()}
-              isDiagnosing={isDiagBuildProp}
-              onUpdateConfig={(patch) =>
-                setBuildPropConfig((prev) => ({ ...prev, ...patch }))
-              }
-              onRunAuto={() => {
-                setPropItems((prev) => applyAutoRecommendations(prev, buildPropConfig));
-                addLog('ok', 'Build proper', 'Recommandations automatiques recalculées.');
-              }}
-              onChangeDecision={(id, decision, customValue) => {
-                setPropItems((prev) =>
-                  prev.map((item) =>
-                    item.id === id
-                      ? { ...item, decision, customValue: customValue ?? item.customValue }
-                      : item
+            {step === 'plan' && (
+              <SurgicalPlanView
+                hits={hits}
+                profile={profile}
+                includeDescription={includeDescription}
+                includeRomDeviceKeys={includeRomDeviceKeys}
+                onToggleIncludeDescription={setIncludeDescription}
+                onToggleIncludeRomDeviceKeys={setIncludeRomDeviceKeys}
+                onToggleHit={handleToggleHit}
+                onUpdateHitValue={handleUpdateHitValue}
+                onEnableZone={handleEnableZone}
+                onContinue={() => setStep('diff')}
+              />
+            )}
+
+            {step === 'diff' && (
+              <DiffOutputView
+                target={target}
+                hits={hits}
+                outputMode={outputMode}
+                isDesktop={isDesktop}
+                isApplying={isApplying}
+                trials={trials}
+                lastError={lastError}
+                lastSuccess={lastSuccess}
+                onChangeOutputMode={setOutputMode}
+                onApply={handleApply}
+                onOpenFolder={(p) => window.myporterDesktop?.openPath(p)}
+                onRestoreTrial={handleRestoreTrial}
+                onDownloadReport={() =>
+                  downloadTextFile(
+                    'RAPPORT_BUILD_PROP.txt',
+                    buildDiagnosticReport(target, radar, profile, hits)
                   )
-                );
-              }}
-              onApply={() => void handleApplyBuildProp()}
-              onOpenFolder={window.myporterDesktop?.openPath ? handleOpenFolder : undefined}
-              onGoHome={() => setActiveModule('accueil')}
-            />
-          )}
-
-          {activeModule === 'hal-blob' && (
-            <HalBlobView
-              issues={halIssues}
-              config={halConfig}
-              hasProjects={hasProjects}
-              outputMode={outputMode}
-              onChangeOutputMode={setOutputMode}
-              diagSummary={halDiagSummary}
-              lastApplyResult={lastHalApplyResult}
-              onOpenFolder={window.myporterDesktop?.openPath ? handleOpenFolder : undefined}
-              onUpdateConfig={(patch) => setHalConfig((prev) => ({ ...prev, ...patch }))}
-              onScan={() => void handleDiagnoseHal()}
-              isDiagnosing={isDiagHal}
-              isApplying={isApplyingHal}
-              onUpdateIssueStatus={(id, status: HalResolutionStatus) => {
-                setHalIssues((prev) =>
-                  prev.map((issue) => (issue.id === id ? { ...issue, status } : issue))
-                );
-                addLog('info', 'HAL and BLOB', `Anomalie ${id} → ${status}.`);
-              }}
-              onPatchAllSafe={() => void handleApplyHalPatches()}
-              onGoHome={() => setActiveModule('accueil')}
-            />
-          )}
-
-          {activeModule === 'atomic-signer' && (
-            <AtomicSignerView
-              keystore={keystore}
-              clusters={clusters}
-              apexTargets={apexTargets}
-              vbmetaTargets={vbmetaTargets}
-              config={signerConfig}
-              targetProject={targetProject}
-              outputMode={outputMode}
-              onChangeOutputMode={setOutputMode}
-              diagSummary={signerDiagSummary}
-              lastApplyResult={lastSignerApplyResult}
-              onOpenFolder={window.myporterDesktop?.openPath ? handleOpenFolder : undefined}
-              onDiagnoseKeys={() => void handleDiagnoseSigner()}
-              isDiagnosingKeys={isDiagSigner}
-              isSigning={isSigning}
-              onGenerateKeystore={(name) => {
-                const created = generatePortableKeystore(name);
-                setKeystore(created);
-                setSignerConfig((prev) => ({ ...prev, keystoreLoaded: true }));
-                addLog('ok', 'Atomic signer', `Trousseau portable ${created.fileName} créé (chmod 0600).`);
-              }}
-              onLoadKeystore={(bundle) => {
-                setKeystore(bundle);
-                setSignerConfig((prev) => ({ ...prev, keystoreLoaded: true }));
-              }}
-              onToggleAutoLoadKey={(enabled) =>
-                setKeystore((prev) => (prev ? { ...prev, autoLoadOnStart: enabled } : null))
-              }
-              onUpdateClusterResolution={(clusterId, resolution) => {
-                setClusters((prev) =>
-                  prev.map((c) => (c.id === clusterId ? { ...c, resolution } : c))
-                );
-                addLog('info', 'Atomic signer', `Stratégie de cluster mise à jour : ${clusterId}.`);
-              }}
-              onToggleApexAction={(id) => {
-                setApexTargets((prev) =>
-                  prev.map((a) =>
-                    a.id === id
-                      ? {
-                          ...a,
-                          action:
-                            a.action === 'resign_payload_and_envelope'
-                              ? 'skip'
-                              : 'resign_payload_and_envelope',
-                        }
-                      : a
-                  )
-                );
-              }}
-              onUpdateConfig={(patch) =>
-                setSignerConfig((prev) => ({ ...prev, ...patch }))
-              }
-              onRunAtomicSign={() => void handleRunAtomicSign()}
-              onLog={addLog}
-            />
-          )}
-
-          {activeModule === 'art-regenerator' && (
-            <ArtRegeneratorView
-              items={artItems}
-              config={artConfig}
-              hasProjects={hasProjects}
-              onDiagnoseArt={() => void handleDiagnoseArt()}
-              isDiagnosingArt={isDiagArt}
-              onUpdateConfig={(patch) => {
-                setArtConfig((prev) => {
-                  const next = { ...prev, ...patch };
-                  setArtItems((cur) =>
-                    applyArtStrategy(cur, next.strategy, next.preserveBaseProfiles)
-                  );
-                  return next;
-                });
-              }}
-              onRunArt={() => {
-                setArtConfig((prev) => ({ ...prev, lastRunAt: new Date().toISOString() }));
-                addLog(
-                  'ok',
-                  'art_regenerator',
-                  artConfig.strategy === 'safe_clean'
-                    ? 'Nettoyage sécurisé des caches ART exécuté (profils .prof/.dm préservés).'
-                    : 'Plan dex2oat assisté généré pour Ubuntu.'
-                );
-              }}
-              onGoHome={() => setActiveModule('accueil')}
-            />
-          )}
+                }
+              />
+            )}
+          </div>
         </main>
       </div>
     </div>
   );
 }
+export default App;

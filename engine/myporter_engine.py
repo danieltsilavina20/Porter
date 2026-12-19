@@ -1983,6 +1983,102 @@ def apply_build_prop(
     }
 
 
+def fetch_github_device_tree(repo_url: str) -> Dict:
+    """Fetch public GitHub Android Device Tree (*.mk / *.prop) and auto-follow *-common repo."""
+    import urllib.parse
+    import urllib.request
+
+    cleaned = repo_url.strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    m = re.match(
+        r"^https://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/tree/([A-Za-z0-9_./-]+))?$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if not m:
+        raise ValueError("URL GitHub invalide (ex. https://github.com/LineageOS/android_device_xiaomi_tucana).")
+
+    owner, repo, preferred_branch = m.group(1), m.group(2), m.group(3)
+    rel_re = re.compile(
+        r"(lineage_[^/]+\.mk|aosp_[^/]+\.mk|device\.mk|boardconfig(common)?\.mk|system\.prop|product\.prop|vendor\.prop|system_ext\.prop|odm\.prop)$",
+        re.IGNORECASE,
+    )
+
+    def _get_json(url: str) -> Dict:
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "MyPorter/2.0"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _get_text(url: str) -> str:
+        req = urllib.request.Request(url, headers={"User-Agent": "MyPorter/2.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    def _load_repo(r_owner: str, r_name: str, p_branch: Optional[str]) -> Tuple[str, Dict[str, str]]:
+        info = _get_json(f"https://api.github.com/repos/{r_owner}/{r_name}")
+        branch = p_branch or info.get("default_branch") or "lineage-22.2"
+        tree = _get_json(
+            f"https://api.github.com/repos/{r_owner}/{r_name}/git/trees/{urllib.parse.quote(branch, safe='')}"
+        )
+        files_out: Dict[str, str] = {}
+        count = 0
+        for item in tree.get("tree") or []:
+            if count >= 12:
+                break
+            path = str(item.get("path") or "")
+            if item.get("type") != "blob" or not rel_re.search(path):
+                continue
+            if int(item.get("size") or 0) > 256 * 1024:
+                continue
+            raw_url = f"https://raw.githubusercontent.com/{r_owner}/{r_name}/{urllib.parse.quote(branch, safe='')}/{path}"
+            try:
+                files_out[f"{r_name}/{path}"] = _get_text(raw_url)
+                count += 1
+            except Exception:
+                continue
+        return branch, files_out
+
+    branch, files = _load_repo(owner, repo, preferred_branch)
+    common_repo_url: Optional[str] = None
+    for content in list(files.values()):
+        cm = re.search(r"device/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+-common)/", content, re.IGNORECASE)
+        if cm:
+            common_name = f"android_device_{cm.group(1)}_{cm.group(2)}"
+            common_repo_url = f"https://github.com/{owner}/{common_name}"
+            try:
+                _, c_files = _load_repo(owner, common_name, None)
+                files.update(c_files)
+            except Exception:
+                pass
+            break
+
+    return {"branch": branch, "commonRepo": common_repo_url, "files": files}
+
+
+def restore_build_prop_backup(project_dir: Path, backup_dir: Path) -> Dict:
+    """Restore backed-up build.prop files strictly confined inside project_dir/.myporter-backups/."""
+    backups_root = (project_dir / ".myporter-backups").resolve()
+    resolved_backup = ensure_confined_path(backups_root, backup_dir.resolve())
+    if not resolved_backup.is_dir():
+        raise FileNotFoundError(f"Sauvegarde introuvable : {resolved_backup}")
+
+    restored: List[str] = []
+    for src in sorted(resolved_backup.rglob("*")):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(resolved_backup)
+        dst = ensure_confined_path(project_dir, project_dir / rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        restored.append(str(rel))
+
+    return {"restoredFiles": restored, "restoredCount": len(restored)}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="MyPorter Offline Engine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2007,6 +2103,13 @@ def main() -> int:
     p_abp.add_argument("--payload", required=True)
     p_abp.add_argument("--mode", choices=["out", "target"], default="out")
     p_abp.add_argument("--out-dir", default="")
+
+    p_rbp = sub.add_parser("restore-build-prop")
+    p_rbp.add_argument("--project", required=True)
+    p_rbp.add_argument("--backup-dir", required=True)
+
+    p_fdt = sub.add_parser("fetch-device-tree")
+    p_fdt.add_argument("--url", required=True)
 
     p_ahp = sub.add_parser("apply-hal-patches")
     p_ahp.add_argument("--project", required=True)
@@ -2048,6 +2151,10 @@ def main() -> int:
     elif args.command == "apply-build-prop":
         od = Path(args.out_dir) if args.out_dir else None
         out = apply_build_prop(Path(args.project), Path(args.payload), output_mode=args.mode, out_dir=od)
+    elif args.command == "restore-build-prop":
+        out = restore_build_prop_backup(Path(args.project), Path(args.backup_dir))
+    elif args.command == "fetch-device-tree":
+        out = fetch_github_device_tree(args.url)
     elif args.command == "apply-hal-patches":
         od = Path(args.out_dir) if args.out_dir else None
         out = apply_hal_patches(Path(args.project), Path(args.base), Path(args.payload), output_mode=args.mode, out_dir=od)

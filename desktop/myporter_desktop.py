@@ -67,6 +67,7 @@ ALLOWED_HELPER_ACTIONS = frozenset({
     "diag-signer",
     "diag-art",
     "apply-build-prop",
+    "restore-build-prop",
     "apply-hal-patches",
     "atomic-sign",
     "patch-vbmeta",
@@ -212,6 +213,15 @@ BRIDGE_SCRIPT = r"""
         payload: payload || {},
         mode: mode === 'target' ? 'target' : 'out',
         outDir: typeof outDir === 'string' ? outDir : '',
+      });
+    },
+    fetchDeviceTree: function(repoUrl) {
+      return call('fetchDeviceTree', { repoUrl: typeof repoUrl === 'string' ? repoUrl : '' });
+    },
+    restoreBuildPropBackup: function(projectPath, backupDir) {
+      return call('restoreBuildPropBackup', {
+        projectPath: typeof projectPath === 'string' ? projectPath : '',
+        backupDir: typeof backupDir === 'string' ? backupDir : '',
       });
     },
     openPath: function(targetPath) {
@@ -453,6 +463,10 @@ class MyPorterWindow(Gtk.Window):
             self._handle_apply_hal_patches(call_id, payload)
         elif method == "runAtomicSign":
             self._handle_atomic_sign(call_id, payload)
+        elif method == "fetchDeviceTree":
+            self._handle_fetch_device_tree(call_id, payload)
+        elif method == "restoreBuildPropBackup":
+            self._handle_restore_build_prop(call_id, payload)
         elif method == "openPath":
             self._handle_open_path(call_id, payload)
         else:
@@ -603,6 +617,50 @@ class MyPorterWindow(Gtk.Window):
             out_dir=out_dir,
             base_path=base_path,
             timeout=1800,
+        )
+
+    def _handle_fetch_device_tree(self, call_id: int, payload: dict) -> None:
+        repo_url = payload.get("repoUrl")
+        if not isinstance(repo_url, str) or not repo_url.startswith("https://github.com/"):
+            self._resolve_js(call_id, False, "URL GitHub invalide.")
+            return
+
+        def worker() -> None:
+            try:
+                cmd = [sys.executable, ENGINE_PATH, "fetch-device-tree", "--url", repo_url]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or "").strip() or f"Code {proc.returncode}"
+                    GLib.idle_add(self._resolve_js, call_id, False, err_msg)
+                else:
+                    GLib.idle_add(
+                        self._resolve_js,
+                        call_id,
+                        True,
+                        {"stdout": proc.stdout, "stderr": proc.stderr},
+                    )
+            except Exception as exc:
+                GLib.idle_add(self._resolve_js, call_id, False, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_restore_build_prop(self, call_id: int, payload: dict) -> None:
+        project_path = payload.get("projectPath")
+        backup_dir = payload.get("backupDir")
+        if not isinstance(project_path, str) or not os.path.isabs(project_path):
+            self._resolve_js(call_id, False, "Chemin absolu du projet requis.")
+            return
+        if not isinstance(backup_dir, str) or not os.path.isabs(backup_dir):
+            self._resolve_js(call_id, False, "Chemin absolu de la sauvegarde requis.")
+            return
+        self._handle_run_engine(
+            call_id,
+            {
+                "action": "restore-build-prop",
+                "projectPath": project_path,
+                "extraArgs": ["--backup-dir", backup_dir],
+            },
+            force_pkexec=False,
         )
 
     def _handle_run_engine(self, call_id: int, payload: dict, force_pkexec: bool = False) -> None:

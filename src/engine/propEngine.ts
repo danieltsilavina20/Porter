@@ -1,270 +1,592 @@
 import {
-  BuildPropConfig,
+  BaseRomData,
+  DeviceProfile,
+  LineDiffRow,
   PartitionName,
-  PropCategory,
-  PropDecision,
-  PropDiffItem,
-  PropDiffStatus,
+  PropTargetHit,
+  PropZone,
+  TargetPartitionName,
+  TargetProjectData,
+  TargetRadarSummary,
 } from '../types/myporter';
 
-const PROTECTED_KEY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
-  {
-    pattern: /^ro\.(system|product|system_ext|odm|vendor)?\.?build\.version\.sdk$/,
-    reason: 'Évite les régressions SDK/API pouvant casser le démarrage system_server.',
-  },
-  {
-    pattern: /^ro\.vndk\.version$/,
-    reason: 'Doit rester aligné avec le VNDK/HAL de la cible et du vendor de base.',
-  },
-  {
-    pattern: /^ro\.(board|vendor)\.api_level$/,
-    reason: 'Verrouille la compatibilité HIDL/AIDL entre framework et vendor de base.',
-  },
-  {
-    pattern: /^ro\.product\.first_api_level$/,
-    reason: 'Impacte les politiques SELinux, Verified Boot et Treble.',
-  },
-  {
-    pattern: /^ro\.apex\.updatable$/,
-    reason: 'Modifier ce drapeau casse le montage des conteneurs APEX/CAPEX au boot.',
-  },
-  {
-    pattern: /^ro\.treble\.enabled$/,
-    reason: 'Requis pour l’architecture Project Treble (Android 12 à 17).',
-  },
-  {
-    pattern: /^ro\.boot\.dynamic_partitions$/,
-    reason: 'Doit rester cohérent avec la table super de l’appareil.',
-  },
-  {
-    pattern: /^ro\.product\.cpu\.abilist/,
-    reason: 'Altérer l’ABI déclenche un échec immédiat de zygote64.',
-  },
-  {
-    pattern: /^ro\.(system|product|system_ext)\.build\.version\.release/,
-    reason: 'La version Android exposée doit rester cohérente avec le framework cible.',
-  },
+export const TARGET_PARTITIONS: TargetPartitionName[] = [
+  'system',
+  'product',
+  'system_ext',
+  'mi_ext',
 ];
 
-export function parseBuildProp(content: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!content) return result;
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eqIdx = line.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = line.slice(0, eqIdx).trim();
-    const value = line.slice(eqIdx + 1).trim();
-    if (key) result[key] = value;
-  }
-  return result;
+export interface ParsedPropLine {
+  lineNumber: number; // 1-indexed
+  raw: string;
+  key: string | null;
+  value: string | null;
+  prefix: string; // everything up to and including '='
 }
 
-const ROM_IDENTITY_ONLY_REGEX =
-  /ro\.(miui|hyperos|lineage|crdroid|evolution|lunaris|oplus|coloros|pixel|custom)\.|^ro\.build\.(display\.id|description|version\.incremental|id|tags|type|date|user|host)|^ro\.(system|system_ext|product)\.build\.(id|tags|type|version\.incremental|date)/i;
-
-const DEVICE_IDENTITY_BASE_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.(model|device|name|brand|manufacturer|marketname|cert|mod_device)$|^ro\.build\.product$/i;
-
-const HARDWARE_BASE_REGEX =
-  /ro\.hardware|ro\.soc|ro\.board\.platform|ro\.chipname|ro\.arch|ro\.vendor\.|persist\.vendor\.|ro\.product\.board|ro\.config\.(vc_call|ringtone|notification|alarm)|ro\.netflix\.bsp_rev|ro\.surface_flinger|debug\.sf\.|ro\.sf\.lcd_density|ro\.vendor\.display|persist\.sys\.sf\./i;
-
-export function classifyPropKey(key: string): {
-  category: PropCategory;
-  isProtected: boolean;
-  riskReason?: string;
-} {
-  for (const rule of PROTECTED_KEY_PATTERNS) {
-    if (rule.pattern.test(key)) {
-      return { category: 'protected', isProtected: true, riskReason: rule.reason };
+export function parseBuildPropLines(content: string): ParsedPropLine[] {
+  if (!content) return [];
+  const rawLines = content.split(/\r?\n/);
+  return rawLines.map((raw, idx) => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      return { lineNumber: idx + 1, raw, key: null, value: null, prefix: '' };
     }
-  }
-  if (/lcd_density|override_density|\.density$|sf\.|display|refresh_rate|color_mode|color_saturation|hdr|hwui/i.test(key)) {
-    return { category: 'display', isProtected: false };
-  }
-  if (/audio|camera|media\.|vendor\.audio|persist\.vendor\.camera|codec|c2\.|dolby|voice/i.test(key)) {
-    return { category: 'media', isProtected: false };
-  }
-  if (/telephony|ril\.|radio|ims|wifi|bluetooth|bt\.|nfc|net\./i.test(key)) {
-    return { category: 'network', isProtected: false };
-  }
-  if (DEVICE_IDENTITY_BASE_REGEX.test(key)) {
-    return { category: 'identity', isProtected: false };
-  }
-  if (ROM_IDENTITY_ONLY_REGEX.test(key) || /fingerprint/i.test(key)) {
-    return { category: 'identity', isProtected: false };
-  }
-  if (HARDWARE_BASE_REGEX.test(key)) {
-    return { category: 'hardware', isProtected: false };
-  }
-  return { category: 'runtime', isProtected: false };
-}
-
-export function isDeviceIdentityKey(key: string): boolean {
-  return DEVICE_IDENTITY_BASE_REGEX.test(key);
-}
-
-export function isRomCoreKey(key: string): boolean {
-  return ROM_IDENTITY_ONLY_REGEX.test(key);
-}
-
-export function recommendPropDecision(
-  key: string,
-  category: PropCategory,
-  isProtected: boolean,
-  status: PropDiffStatus,
-  config: Pick<
-    BuildPropConfig,
-    | 'protectSystemApi'
-    | 'preserveTargetFingerprint'
-    | 'preferBaseDeviceIdentity'
-    | 'syncDisplayDensity'
-    | 'syncHardwareProps'
-  >
-): PropDecision {
-  if (status === 'identical') {
-    return 'keep_target';
-  }
-  // 1) Critical Android boot / API / SDK / VNDK / ABI / Treble keys MUST stay on Target
-  if (isProtected && config.protectSystemApi) {
-    return status === 'only_base' ? 'use_base' : 'keep_target';
-  }
-  // 2) Device identity shown in Settings > About phone (model, device, marketname, brand, manufacturer)
-  //    MUST prefer BASE (e.g. tucana instead of raphael) when present in Base!
-  if (isDeviceIdentityKey(key) && config.preferBaseDeviceIdentity) {
-    return status === 'only_target' ? 'keep_target' : 'use_base';
-  }
-  // 3) Debug / log properties stay on Target unless only in Base
-  if (/debug\..*log|disableadblogs|enableadblogs|log\.tag|logd|persist\.sys\.usb/i.test(key)) {
-    return status === 'only_base' ? 'keep_target' : 'keep_target';
-  }
-  // 4) ROM version/UI/build display & fingerprint stay on Target (keeps ROM functioning & features intact)
-  if (isRomCoreKey(key)) {
-    return 'keep_target';
-  }
-  if (/fingerprint/i.test(key)) {
-    return config.preserveTargetFingerprint ? 'keep_target' : status === 'only_target' ? 'keep_target' : 'use_base';
-  }
-  // 5) Display DPI / screen / color / refresh rate -> BASE (physical screen matches Base!)
-  if (category === 'display' && config.syncDisplayDensity) {
-    return status === 'only_target' ? 'keep_target' : 'use_base';
-  }
-  // 6) Hardware / SoC / vendor / audio / camera / radio / telephony / Wi-Fi / BT / NFC -> BASE
-  if ((category === 'hardware' || category === 'media' || category === 'network') && config.syncHardwareProps) {
-    return status === 'only_target' ? 'keep_target' : 'use_base';
-  }
-  // 7) Any property only present in Target (ROM features) stays on Target
-  if (status === 'only_target') {
-    return 'keep_target';
-  }
-  // 8) Non-critical properties present ONLY in Base default to Target unless hardware/identity
-  if (status === 'only_base') {
-    return 'keep_target';
-  }
-  return 'keep_target';
-}
-
-export function diffBuildProps(
-  targetPropsByPartition: Partial<Record<PartitionName, string>>,
-  basePropsByPartition: Partial<Record<PartitionName, string>>,
-  config: Pick<
-    BuildPropConfig,
-    | 'targetPartitions'
-    | 'protectSystemApi'
-    | 'preserveTargetFingerprint'
-    | 'preferBaseDeviceIdentity'
-    | 'syncDisplayDensity'
-    | 'syncHardwareProps'
-  >
-): PropDiffItem[] {
-  const items: PropDiffItem[] = [];
-
-  for (const partition of config.targetPartitions) {
-    const targetMap = parseBuildProp(targetPropsByPartition[partition] ?? '');
-    const baseMap = parseBuildProp(basePropsByPartition[partition] ?? '');
-    const keys = Array.from(new Set([...Object.keys(targetMap), ...Object.keys(baseMap)])).sort();
-
-    for (const key of keys) {
-      const targetValue = Object.prototype.hasOwnProperty.call(targetMap, key)
-        ? targetMap[key]
-        : null;
-      const baseValue = Object.prototype.hasOwnProperty.call(baseMap, key) ? baseMap[key] : null;
-
-      let status: PropDiffStatus;
-      if (targetValue === null) status = 'only_base';
-      else if (baseValue === null) status = 'only_target';
-      else if (targetValue === baseValue) status = 'identical';
-      else status = 'conflict';
-
-      const { category, isProtected, riskReason } = classifyPropKey(key);
-      const recommended = recommendPropDecision(key, category, isProtected, status, config);
-
-      items.push({
-        id: `${partition}:${key}`,
-        partition,
-        key,
-        targetValue,
-        baseValue,
-        category,
-        status,
-        protected: isProtected,
-        riskReason,
-        recommendedDecision: recommended,
-        decision: recommended,
-      });
+    const eqIdx = raw.indexOf('=');
+    if (eqIdx <= 0) {
+      return { lineNumber: idx + 1, raw, key: null, value: null, prefix: '' };
     }
-  }
-
-  return items;
-}
-
-export function applyAutoRecommendations(
-  items: PropDiffItem[],
-  config: Pick<
-    BuildPropConfig,
-    | 'protectSystemApi'
-    | 'preserveTargetFingerprint'
-    | 'preferBaseDeviceIdentity'
-    | 'syncDisplayDensity'
-    | 'syncHardwareProps'
-  >
-): PropDiffItem[] {
-  return items.map((item) => {
-    const recommended = recommendPropDecision(
-      item.key,
-      item.category,
-      item.protected,
-      item.status,
-      config
-    );
+    const key = raw.slice(0, eqIdx).trim();
+    const value = raw.slice(eqIdx + 1).trim();
     return {
-      ...item,
-      recommendedDecision: recommended,
-      decision: recommended,
+      lineNumber: idx + 1,
+      raw,
+      key,
+      value,
+      prefix: raw.slice(0, eqIdx + 1),
     };
   });
 }
 
-export function detectSdkRegression(items: PropDiffItem[]): PropDiffItem[] {
-  return items.filter((item) => {
-    if (!item.protected) return false;
-    if (item.decision !== 'use_base' && item.decision !== 'custom') return false;
-    const tNum = Number(item.targetValue);
-    const bNum = Number(item.decision === 'custom' ? item.customValue : item.baseValue);
-    if (!Number.isNaN(tNum) && !Number.isNaN(bNum) && bNum !== tNum) {
-      return true;
+export function parseBuildPropMap(content: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const line of parseBuildPropLines(content)) {
+    if (line.key !== null && line.value !== null) {
+      map[line.key] = line.value;
     }
-    return item.targetValue !== (item.decision === 'custom' ? item.customValue : item.baseValue);
-  });
+  }
+  return map;
+}
+
+const IDENTITY_DEVICE_REGEX =
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.device$|^ro\.build\.product$|^ro\.(lineage|lunaris|crdroid|evolution|pixel|aospa|derp|cherish|arrow|spark|rising|project|havoc|corvus|matrixx|superior|alphadroid|bliss)\.device$/i;
+
+const IDENTITY_MODEL_REGEX =
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.(model|marketname)$/i;
+
+const IDENTITY_NAME_REGEX =
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.name$/i;
+
+const IDENTITY_BRAND_REGEX =
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm))?\.(brand|manufacturer)$/i;
+
+const IDENTITY_FLAVOR_REGEX = /^ro\.build\.flavor$/i;
+const IDENTITY_DESC_REGEX = /^ro\.build\.description$/i;
+
+const PROTECTED_SETUP_WIZARD_REGEX = /^(ro\.setupwizard\.|setupwizard\.)/i;
+
+const PROTECTED_BOOT_REGEX =
+  /^ro\.(system|product|system_ext|vendor|odm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package|maintainer)|^ro\.(lineage|crdroid|evolution)\.build/i;
+
+const HARDWARE_CAUTION_REGEX =
+  /^ro\.netflix\.bsp_rev$|^ro\.bpf\.kver_override$|^ro\.sf\.lcd_density$|^persist\.sys\.hbmservice_file$|^persist\.sys\.udfps\.|^persist\.vendor\.audio|^audio\.offload\.|^vendor\.camera\.|^camera\.disable_zsl_mode$|^persist\.vendor\.camera\.|^persist\.vendor\.cne\.|^persist\.vendor\.dpm\.|^persist\.vendor\.color\.|^persist\.vendor\.ssr\.|^ro\.vendor\.qti\.|^debug\.gralloc\.|^debug\.sf\.|^ro\.surface_flinger\.uclamp|^persist\.data\.|^persist\.rmnet\.|^persist\.dbg\.(volte|vt|wfc)_avail_ovr$|^ro\.hardware\.|^ro\.soc\.|^ro\.board\.platform$|^ro\.chipname$/i;
+
+function isIdentityKey(key: string): boolean {
+  return (
+    IDENTITY_DEVICE_REGEX.test(key) ||
+    IDENTITY_MODEL_REGEX.test(key) ||
+    IDENTITY_NAME_REGEX.test(key) ||
+    IDENTITY_BRAND_REGEX.test(key) ||
+    IDENTITY_FLAVOR_REGEX.test(key) ||
+    IDENTITY_DESC_REGEX.test(key)
+  );
+}
+
+function isRomDeviceKey(key: string): boolean {
+  return /^ro\.(lineage|lunaris|crdroid|evolution|pixel|aospa|derp|cherish|arrow|spark|rising|project|havoc|corvus|matrixx|superior|alphadroid|bliss)\.device$/i.test(
+    key
+  );
+}
+
+export function buildTargetRadar(target: TargetProjectData): TargetRadarSummary {
+  let totalLines = 0;
+  let totalKeyEntries = 0;
+  let identityHitsCount = 0;
+  let setupWizardKeysCount = 0;
+  let hardwareCautionCount = 0;
+  let duplicateKeysCount = 0;
+
+  let detectedCodename: string | null = null;
+  let detectedModel: string | null = null;
+  let detectedRomName: string | null = null;
+  let detectedRomVersion: string | null = null;
+  let detectedAndroidVersion: string | null = null;
+  let detectedSdk: string | null = null;
+  let detectedFingerprint: string | null = null;
+  let detectedCommonHeader: string | null = null;
+  let detectedSocHint: string | null = null;
+
+  const partitionsPresent = TARGET_PARTITIONS.filter(
+    (p) => typeof target.rawBuildProps[p] === 'string' && target.rawBuildProps[p]!.trim().length > 0
+  );
+
+  for (const part of partitionsPresent) {
+    const content = target.rawBuildProps[part] ?? '';
+    const lines = parseBuildPropLines(content);
+    totalLines += lines.length;
+    const seenInPart = new Set<string>();
+
+    for (const line of lines) {
+      if (line.key === null && line.raw.includes('# from device/')) {
+        const m = line.raw.match(/# from (device\/[^\s]+)/i);
+        if (m && !detectedCommonHeader && /common/i.test(m[1])) {
+          detectedCommonHeader = m[1];
+          const socMatch = m[1].match(/(sm\d{4}|sdm\d{3}|msm\d{4}|mt\d{4}|exynos\d{4})/i);
+          if (socMatch) detectedSocHint = socMatch[1].toLowerCase();
+        }
+      }
+      if (line.key === null || line.value === null) continue;
+      totalKeyEntries += 1;
+      if (seenInPart.has(line.key)) duplicateKeysCount += 1;
+      seenInPart.add(line.key);
+
+      if (PROTECTED_SETUP_WIZARD_REGEX.test(line.key)) {
+        setupWizardKeysCount += 1;
+      } else if (isIdentityKey(line.key)) {
+        identityHitsCount += 1;
+      } else if (HARDWARE_CAUTION_REGEX.test(line.key)) {
+        hardwareCautionCount += 1;
+      }
+
+      if (!detectedCodename && IDENTITY_DEVICE_REGEX.test(line.key) && line.value) {
+        detectedCodename = line.value;
+      }
+      if (!detectedModel && IDENTITY_MODEL_REGEX.test(line.key) && line.value) {
+        detectedModel = line.value;
+      }
+      if (!detectedAndroidVersion && /^ro\.(system\.)?build\.version\.release$/.test(line.key)) {
+        detectedAndroidVersion = line.value;
+      }
+      if (/^ro\.(system\.)?build\.version\.sdk_full$/.test(line.key)) {
+        detectedSdk = line.value;
+      } else if (!detectedSdk && /^ro\.(system\.)?build\.version\.sdk$/.test(line.key)) {
+        detectedSdk = line.value;
+      }
+      if (!detectedFingerprint && /^ro\.(system\.)?build\.fingerprint$/.test(line.key)) {
+        detectedFingerprint = line.value;
+      }
+      if (!detectedRomVersion && /^ro\.lunaris\.display\.version$/.test(line.key)) {
+        detectedRomName = 'Lunaris';
+        detectedRomVersion = line.value;
+      } else if (!detectedRomVersion && /^ro\.lineage\.version$/.test(line.key)) {
+        detectedRomName = 'LineageOS';
+        detectedRomVersion = line.value;
+      } else if (!detectedRomVersion && /^ro\.crdroid\.display\.version$/.test(line.key)) {
+        detectedRomName = 'crDroid';
+        detectedRomVersion = line.value;
+      }
+      if (!detectedSocHint && line.key === 'ro.netflix.bsp_rev' && line.value) {
+        const bspM = line.value.match(/Q(\d{3,4})/i);
+        if (bspM) detectedSocHint = `Snapdragon ${bspM[1]}`;
+      }
+    }
+  }
+
+  const isSpoofedFingerprint = Boolean(
+    detectedFingerprint &&
+      detectedCodename &&
+      !detectedFingerprint.toLowerCase().includes(detectedCodename.toLowerCase())
+  );
+
+  return {
+    totalLines,
+    totalKeyEntries,
+    detectedCodename,
+    detectedModel,
+    detectedRomName,
+    detectedRomVersion,
+    detectedAndroidVersion,
+    detectedSdk,
+    detectedFingerprint,
+    isSpoofedFingerprint,
+    detectedCommonHeader,
+    detectedSocHint,
+    identityHitsCount,
+    setupWizardKeysCount,
+    hardwareCautionCount,
+    partitionsPresent,
+    duplicateKeysCount,
+  };
+}
+
+function lookupBaseRomValue(
+  baseRom: BaseRomData | null,
+  partition: TargetPartitionName,
+  key: string
+): string | null {
+  if (!baseRom) return null;
+  const order: PartitionName[] = [
+    partition,
+    'system',
+    'product',
+    'system_ext',
+    'vendor',
+    'odm',
+    'mi_ext',
+  ];
+  for (const p of order) {
+    const raw = baseRom.rawBuildProps[p];
+    if (!raw) continue;
+    const map = parseBuildPropMap(raw);
+    if (Object.prototype.hasOwnProperty.call(map, key) && map[key] !== '') {
+      return map[key];
+    }
+  }
+  return null;
+}
+
+function resolveIdentityProposal(
+  key: string,
+  profile: DeviceProfile,
+  baseRom: BaseRomData | null,
+  partition: TargetPartitionName
+): { value: string; source: PropTargetHit['valueSource'] } {
+  const fromBase = lookupBaseRomValue(baseRom, partition, key);
+  if (fromBase !== null) {
+    return { value: fromBase, source: 'base-rom' };
+  }
+  if (Object.prototype.hasOwnProperty.call(profile.extractedProps, key) && profile.extractedProps[key]) {
+    return { value: profile.extractedProps[key], source: 'device-tree' };
+  }
+  if (IDENTITY_DEVICE_REGEX.test(key)) {
+    return { value: profile.codename, source: profile.sourceType === 'github-tree' || profile.sourceType === 'local-tree' ? 'device-tree' : 'profile' };
+  }
+  if (IDENTITY_MODEL_REGEX.test(key)) {
+    const val = /marketname/i.test(key) ? profile.marketName || profile.model : profile.model;
+    return { value: val, source: profile.sourceType === 'github-tree' || profile.sourceType === 'local-tree' ? 'device-tree' : 'profile' };
+  }
+  if (IDENTITY_NAME_REGEX.test(key)) {
+    return { value: profile.codename, source: 'profile' };
+  }
+  if (IDENTITY_BRAND_REGEX.test(key)) {
+    const val = /manufacturer/i.test(key) ? profile.manufacturer : profile.brand;
+    return { value: val, source: 'profile' };
+  }
+  if (IDENTITY_FLAVOR_REGEX.test(key)) {
+    return { value: profile.flavor || `${profile.codename}-user`, source: 'derived' };
+  }
+  if (IDENTITY_DESC_REGEX.test(key)) {
+    return { value: profile.buildDescription, source: 'profile' };
+  }
+  return { value: profile.codename, source: 'profile' };
+}
+
+function describeKeyForHumans(key: string): { label: string; reason: string } {
+  if (isRomDeviceKey(key)) {
+    return {
+      label: 'Nom interne de l’appareil pour la custom ROM',
+      reason: 'Aligné sur votre appareil de Base pour les infos « À propos » et la cohérence interne.',
+    };
+  }
+  if (IDENTITY_DEVICE_REGEX.test(key)) {
+    return {
+      label: 'Nom de code de l’appareil',
+      reason: 'Affiche votre vrai appareil (ex. tucana) dans Paramètres > À propos.',
+    };
+  }
+  if (IDENTITY_MODEL_REGEX.test(key)) {
+    return {
+      label: /marketname/i.test(key) ? 'Nom commercial (Market Name)' : 'Modèle affiché dans Paramètres',
+      reason: 'Remplace le nom affiché dans « À propos du téléphone » (ex. Mi Note 10).',
+    };
+  }
+  if (IDENTITY_NAME_REGEX.test(key)) {
+    return {
+      label: 'Nom produit système',
+      reason: 'Identifiant produit synchronisé avec le nom de code de votre téléphone.',
+    };
+  }
+  if (IDENTITY_BRAND_REGEX.test(key)) {
+    return {
+      label: /manufacturer/i.test(key) ? 'Fabricant' : 'Marque',
+      reason: 'Marque et fabricant affichés dans le système.',
+    };
+  }
+  if (IDENTITY_FLAVOR_REGEX.test(key)) {
+    return {
+      label: 'Profil de compilation (flavor)',
+      reason: 'Identifie la build par rapport à votre modèle (ex. tucana-user).',
+    };
+  }
+  if (IDENTITY_DESC_REGEX.test(key)) {
+    return {
+      label: 'Description de la build stock',
+      reason: 'Optionnel : utile pour identifier la base Xiaomi, ne change pas Play Integrity.',
+    };
+  }
+  if (PROTECTED_SETUP_WIZARD_REGEX.test(key)) {
+    return {
+      label: 'Configuration Setup Wizard',
+      reason: 'Verrouillé volontairement pour éviter les crashs/blocages au premier démarrage.',
+    };
+  }
+  if (/fingerprint/i.test(key)) {
+    return {
+      label: 'Empreinte d’authentification (Fingerprint)',
+      reason: 'Verrouillée pour préserver le boot et Play Integrity (ex. bluejay_beta).',
+    };
+  }
+  if (/sdk|release|llndk|vndk|api_level/i.test(key)) {
+    return {
+      label: 'Version Android / SDK / API',
+      reason: 'Verrouillée : modifier cette valeur casse le démarrage Android.',
+    };
+  }
+  if (/^dalvik\.vm\.|^pm\.dexopt\.|^apexd\./i.test(key)) {
+    return {
+      label: 'Moteur ART / compilation dexopt',
+      reason: 'Spécifique à la version Android de la ROM cible — ne pas modifier.',
+    };
+  }
+  if (/^ro\.netflix\.bsp_rev$/i.test(key)) {
+    return {
+      label: 'Révision Netflix BSP (SoC)',
+      reason: 'Signature de puce pour Netflix HD : la Cible porte peut-être un autre SoC (ex. Q855 vs Q6150). Testez après un premier boot réussi.',
+    };
+  }
+  if (/^ro\.bpf\.kver_override$/i.test(key)) {
+    return {
+      label: 'Version noyau eBPF forcée',
+      reason: 'Dépend directement du noyau (boot) de votre Base. À ne modifier que si un bug réseau/statistiques apparaît.',
+    };
+  }
+  if (/^persist\.sys\.hbmservice_file$/i.test(key)) {
+    return {
+      label: 'Chemin écran Haute Luminosité (HBM)',
+      reason: 'Dépend du driver écran de votre noyau de Base — à vérifier avant d’activer.',
+    };
+  }
+  if (/^ro\.sf\.lcd_density$/i.test(key)) {
+    return {
+      label: 'Densité écran (DPI)',
+      reason: 'Ajuste la taille des icônes et du texte sur votre dalle physique.',
+    };
+  }
+  if (/camera/i.test(key)) {
+    return {
+      label: 'Réglage appareil photo',
+      reason: 'Spécifique aux capteurs / vendor caméra — testez uniquement après boot confirmé.',
+    };
+  }
+  if (/audio/i.test(key)) {
+    return {
+      label: 'Réglage audio',
+      reason: 'Spécifique au DSP audio de la plateforme matérielle — décoché par sécurité.',
+    };
+  }
+  if (/cne|dpm|rmnet|persist\.data|volte|vt|wfc/i.test(key)) {
+    return {
+      label: 'Réseau / IMS / modem Qualcomm',
+      reason: 'Dépend du modem de la Base — à modifier un par un uniquement si nécessaire.',
+    };
+  }
+  if (/debug\.|gralloc|uclamp|color\.matrix|udfps|core_ctl|ssr/i.test(key)) {
+    return {
+      label: 'Paramètre matériel bas niveau',
+      reason: 'Lié à la plateforme SoC : garder la valeur qui fonctionne tant que le boot et Setup Wizard sont OK.',
+    };
+  }
+  return {
+    label: 'Propriété système',
+    reason: 'Laissée intacte par défaut pour garantir la stabilité.',
+  };
+}
+
+export interface BuildPlanOptions {
+  includeDescription?: boolean;
+  includeRomDeviceKeys?: boolean;
+}
+
+export function buildSurgicalPlan(
+  target: TargetProjectData,
+  profile: DeviceProfile,
+  baseRom: BaseRomData | null,
+  options: BuildPlanOptions = {}
+): PropTargetHit[] {
+  const { includeDescription = false, includeRomDeviceKeys = true } = options;
+  const hits: PropTargetHit[] = [];
+  const existingKeysByPart: Partial<Record<TargetPartitionName, Set<string>>> = {};
+
+  for (const partition of TARGET_PARTITIONS) {
+    const raw = target.rawBuildProps[partition];
+    if (!raw) continue;
+    const lines = parseBuildPropLines(raw);
+    const keySet = new Set<string>();
+    existingKeysByPart[partition] = keySet;
+
+    for (const line of lines) {
+      if (line.key === null || line.value === null) continue;
+      keySet.add(line.key);
+
+      const id = `${partition}:${line.lineNumber}:${line.key}`;
+      const info = describeKeyForHumans(line.key);
+
+      // 1) Locked critical keys (Setup Wizard, Fingerprint, SDK/API/Treble, ART/dexopt, ROM version)
+      if (PROTECTED_SETUP_WIZARD_REGEX.test(line.key) || PROTECTED_BOOT_REGEX.test(line.key)) {
+        hits.push({
+          id,
+          partition,
+          lineNumber: line.lineNumber,
+          key: line.key,
+          currentValue: line.value,
+          proposedValue: line.value,
+          valueSource: 'none',
+          zone: 'protected',
+          enabled: false,
+          locked: true,
+          label: info.label,
+          reason: info.reason,
+          riskLevel: 'critical',
+        });
+        continue;
+      }
+
+      // 2) Device Identity keys (synchronized across system, product, system_ext, mi_ext)
+      if (isIdentityKey(line.key)) {
+        const { value: proposedValue, source } = resolveIdentityProposal(
+          line.key,
+          profile,
+          baseRom,
+          partition
+        );
+        const isDifferent = proposedValue.trim() !== line.value.trim() && proposedValue.trim() !== '';
+        const isDesc = IDENTITY_DESC_REGEX.test(line.key);
+        const isRomDev = isRomDeviceKey(line.key);
+        const defaultEnabled =
+          isDifferent &&
+          (!isDesc || includeDescription) &&
+          (!isRomDev || includeRomDeviceKeys);
+
+        hits.push({
+          id,
+          partition,
+          lineNumber: line.lineNumber,
+          key: line.key,
+          currentValue: line.value,
+          proposedValue: isDifferent ? proposedValue : line.value,
+          valueSource: source,
+          zone: 'identity',
+          enabled: defaultEnabled,
+          locked: false,
+          label: info.label,
+          reason: info.reason,
+          riskLevel: isDesc ? 'caution' : 'safe',
+        });
+        continue;
+      }
+
+      // 3) Hardware / SoC caution keys — UNCHECKED by default so Setup Wizard never crashes
+      if (HARDWARE_CAUTION_REGEX.test(line.key)) {
+        let proposed = lookupBaseRomValue(baseRom, partition, line.key);
+        let source: PropTargetHit['valueSource'] = 'base-rom';
+
+        if (proposed === null && line.key === 'ro.netflix.bsp_rev' && profile.netflixBspRev) {
+          proposed = profile.netflixBspRev;
+          source = 'device-tree';
+        } else if (proposed === null && line.key === 'ro.sf.lcd_density' && profile.lcdDensity) {
+          proposed = profile.lcdDensity;
+          source = 'device-tree';
+        } else if (proposed === null && profile.extractedProps[line.key]) {
+          proposed = profile.extractedProps[line.key];
+          source = 'device-tree';
+        }
+
+        hits.push({
+          id,
+          partition,
+          lineNumber: line.lineNumber,
+          key: line.key,
+          currentValue: line.value,
+          proposedValue: proposed ?? line.value,
+          valueSource: proposed !== null ? source : 'none',
+          zone: 'hardware',
+          enabled: false,
+          locked: false,
+          label: info.label,
+          reason:
+            proposed !== null && proposed !== line.value
+              ? `${info.reason} Valeur Base/Tree détectée : ${proposed}.`
+              : info.reason,
+          riskLevel: 'caution',
+        });
+        continue;
+      }
+
+      // 4) Other untouched keys (available for inspection if needed)
+      hits.push({
+        id,
+        partition,
+        lineNumber: line.lineNumber,
+        key: line.key,
+        currentValue: line.value,
+        proposedValue: line.value,
+        valueSource: 'none',
+        zone: 'other',
+        enabled: false,
+        locked: false,
+        label: info.label,
+        reason: info.reason,
+        riskLevel: 'safe',
+      });
+    }
+  }
+
+  // 5) Optional `only_base` keys from Base ROM or Device Tree (NEVER enabled by default!)
+  const candidateAdditions = new Map<string, { value: string; source: PropTargetHit['valueSource'] }>();
+  if (baseRom) {
+    for (const part of ['system', 'product', 'system_ext'] as PartitionName[]) {
+      const map = parseBuildPropMap(baseRom.rawBuildProps[part] ?? '');
+      for (const [k, v] of Object.entries(map)) {
+        if (!v) continue;
+        if (PROTECTED_SETUP_WIZARD_REGEX.test(k) || PROTECTED_BOOT_REGEX.test(k)) continue;
+        if (isIdentityKey(k) || HARDWARE_CAUTION_REGEX.test(k)) {
+          candidateAdditions.set(k, { value: v, source: 'base-rom' });
+        }
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(profile.extractedProps)) {
+    if (!v || candidateAdditions.has(k)) continue;
+    if (PROTECTED_SETUP_WIZARD_REGEX.test(k) || PROTECTED_BOOT_REGEX.test(k)) continue;
+    if (isIdentityKey(k) || HARDWARE_CAUTION_REGEX.test(k)) {
+      candidateAdditions.set(k, { value: v, source: 'device-tree' });
+    }
+  }
+
+  const systemKeys = existingKeysByPart.system;
+  if (systemKeys) {
+    for (const [k, meta] of candidateAdditions.entries()) {
+      const existsAnywhere = TARGET_PARTITIONS.some((p) => existingKeysByPart[p]?.has(k));
+      if (existsAnywhere) continue;
+      const info = describeKeyForHumans(k);
+      hits.push({
+        id: `system:add:${k}`,
+        partition: 'system',
+        lineNumber: 0,
+        key: k,
+        currentValue: '(absent)',
+        proposedValue: meta.value,
+        valueSource: meta.source,
+        zone: 'only_base',
+        enabled: false,
+        locked: false,
+        label: info.label,
+        reason: 'Absente de la Cible : non ajoutée par défaut pour éviter d’injecter une clé incompatible dans Android 16.',
+        riskLevel: 'caution',
+      });
+    }
+  }
+
+  return hits;
 }
 
 /**
- * Patch an original build.prop text 100% preserving its exact structure:
- * - Zero comments added, zero lines reordered
- * - Unchanged keys, comments, and blank lines stay byte-for-byte identical
- * - Only changed keys (use_base / custom) get their value replaced in-place
- * - New keys (only_base chosen as use_base) are appended cleanly at the end
+ * Patch an original build.prop content with 100% exact formatting preservation:
+ * - ZERO comments added, ZERO reordering of lines or blank lines
+ * - Preserves duplicate keys (each matching key updates in-place cleanly)
+ * - Preserves original CRLF / LF line endings
+ * - Appends ONLY explicitly enabled `only_base` additions at the end
  */
 export function patchBuildPropContentExact(
   originalContent: string,
@@ -272,6 +594,7 @@ export function patchBuildPropContentExact(
   additions: Record<string, string> = {}
 ): string {
   const eol = originalContent.includes('\r\n') ? '\r\n' : '\n';
+  const hadTrailingNewline = originalContent.endsWith('\n');
   const lines = originalContent.split(/\r?\n/);
   const replacedKeys = new Set<string>();
 
@@ -283,293 +606,139 @@ export function patchBuildPropContentExact(
     const rawKey = line.slice(0, eqIdx).trim();
     if (Object.prototype.hasOwnProperty.call(replacements, rawKey)) {
       replacedKeys.add(rawKey);
-      const keyPrefix = line.slice(0, eqIdx + 1);
-      return `${keyPrefix}${replacements[rawKey]}`;
+      return `${line.slice(0, eqIdx + 1)}${replacements[rawKey]}`;
     }
     return line;
   });
 
-  const toAppend: string[] = [];
-  for (const [k, v] of Object.entries(additions)) {
-    if (!replacedKeys.has(k)) {
-      toAppend.push(`${k}=${v}`);
-    }
-  }
-
+  const toAppend = Object.entries(additions).filter(([k]) => !replacedKeys.has(k));
   if (toAppend.length > 0) {
-    // Keep clean single trailing newline before appending new entries
     while (outLines.length > 0 && outLines[outLines.length - 1] === '') {
       outLines.pop();
     }
-    outLines.push(...toAppend);
-    outLines.push('');
+    for (const [k, v] of toAppend) {
+      outLines.push(`${k}=${v}`);
+    }
+    if (hadTrailingNewline) {
+      outLines.push('');
+    }
   }
 
   return outLines.join(eol);
 }
 
-export function serializeMergedBuildProp(
-  items: PropDiffItem[],
-  partition: PartitionName,
-  originalRawContent?: string
-): string {
-  const replacements: Record<string, string> = {};
-  const additions: Record<string, string> = {};
-
-  for (const item of items) {
-    if (item.partition !== partition) continue;
-    let desired: string | null = null;
-    if (item.decision === 'keep_target') desired = item.targetValue;
-    else if (item.decision === 'use_base') desired = item.baseValue;
-    else if (item.decision === 'custom') desired = item.customValue ?? item.targetValue;
-    if (desired === null || desired === undefined) continue;
-
-    if (item.targetValue === null) {
-      additions[item.key] = desired;
-    } else if (desired !== item.targetValue) {
-      replacements[item.key] = desired;
-    }
-  }
-
-  if (originalRawContent && originalRawContent.trim().length > 0) {
-    return patchBuildPropContentExact(originalRawContent, replacements, additions);
-  }
-
-  // Fallback when no original file text is provided (preserve pure key=value lines, NO comments!)
-  const lines: string[] = [];
-  for (const item of items) {
-    if (item.partition !== partition) continue;
-    let value: string | null = null;
-    if (item.decision === 'keep_target') value = item.targetValue;
-    else if (item.decision === 'use_base') value = item.baseValue;
-    else if (item.decision === 'custom') value = item.customValue ?? item.targetValue;
-    if (value !== null && value !== undefined) {
-      lines.push(`${item.key}=${value}`);
-    }
-  }
-  return lines.join('\n') + '\n';
-}
-
-export function buildBuildPropPatchPayload(items: PropDiffItem[]): {
-  replacements: Record<string, Record<string, string>>;
-  additions: Record<string, Record<string, string>>;
+export function buildPatchPayload(hits: PropTargetHit[]): {
+  replacements: Partial<Record<TargetPartitionName, Record<string, string>>>;
+  additions: Partial<Record<TargetPartitionName, Record<string, string>>>;
+  changedKeysList: string[];
 } {
-  const replacements: Record<string, Record<string, string>> = {};
-  const additions: Record<string, Record<string, string>> = {};
+  const replacements: Partial<Record<TargetPartitionName, Record<string, string>>> = {};
+  const additions: Partial<Record<TargetPartitionName, Record<string, string>>> = {};
+  const changedSet = new Set<string>();
 
-  for (const item of items) {
-    let desired: string | null = null;
-    if (item.decision === 'keep_target') desired = item.targetValue;
-    else if (item.decision === 'use_base') desired = item.baseValue;
-    else if (item.decision === 'custom') desired = item.customValue ?? item.targetValue;
-    if (desired === null || desired === undefined) continue;
+  for (const hit of hits) {
+    if (!hit.enabled || hit.locked) continue;
+    const finalVal = (hit.customValue ?? hit.proposedValue).trim();
+    if (!finalVal && hit.zone === 'only_base') continue;
 
-    if (item.targetValue === null) {
-      additions[item.partition] ??= {};
-      additions[item.partition][item.key] = desired;
-    } else if (desired !== item.targetValue) {
-      replacements[item.partition] ??= {};
-      replacements[item.partition][item.key] = desired;
+    if (hit.zone === 'only_base') {
+      if (!additions[hit.partition]) additions[hit.partition] = {};
+      additions[hit.partition]![hit.key] = finalVal;
+      changedSet.add(`${hit.partition}:${hit.key}`);
+    } else if (finalVal !== hit.currentValue) {
+      if (!replacements[hit.partition]) replacements[hit.partition] = {};
+      replacements[hit.partition]![hit.key] = finalVal;
+      changedSet.add(`${hit.partition}:${hit.key}`);
     }
   }
 
-  return { replacements, additions };
-}
-
-export function explainPropForHumans(item: PropDiffItem): {
-  humanTitle: string;
-  humanWhy: string;
-} {
-  const k = item.key.toLowerCase();
-  if (/\.version\.sdk$/.test(k)) {
-    return {
-      humanTitle: 'Version technique Android (SDK)',
-      humanWhy: 'Si on change ce chiffre, les applis système et le démarrage risquent de crasher. Gardez la valeur de la Cible.',
-    };
-  }
-  if (/\.version\.release/.test(k)) {
-    return {
-      humanTitle: 'Numéro de version Android affiché',
-      humanWhy: 'Doit correspondre au système installé (Cible) pour éviter les bugs système.',
-    };
-  }
-  if (/vndk\.version/.test(k)) {
-    return {
-      humanTitle: 'Compatibilité pilotes (VNDK)',
-      humanWhy: 'Assure le dialogue entre Android et les pilotes matériels. Clé critique verrouillée.',
-    };
-  }
-  if (/api_level/.test(k)) {
-    return {
-      humanTitle: 'Niveau d’API matériel',
-      humanWhy: 'Lié au processeur et au vendor d’origine. Ne pas modifier sans raison précise.',
-    };
-  }
-  if (/abilist/.test(k)) {
-    return {
-      humanTitle: 'Architecture processeur (64/32 bits)',
-      humanWhy: 'Changer ce réglage empêche le téléphone de démarrer (crash zygote).',
-    };
-  }
-  if (/dynamic_partitions|treble|apex\.updatable/.test(k)) {
-    return {
-      humanTitle: 'Structure des partitions / APEX',
-      humanWhy: 'Réglage fondamental de démarrage Android 12–17. Gardez impérativement la Cible.',
-    };
-  }
-  if (/lcd_density|override_density|\.density$/.test(k)) {
-    return {
-      humanTitle: 'Taille d’affichage (DPI écran)',
-      humanWhy: 'Détermine la taille des icônes et du texte sur votre écran physique : prendre la Base évite un écran zoomé ou minuscule.',
-    };
-  }
-  if (/color_saturation|color_mode|enable_hwc|sf\.|refresh_rate|display|hdr|hwui/.test(k)) {
-    return {
-      humanTitle: 'Rendu écran / couleurs / fluidité',
-      humanWhy: 'Réglage graphique lié à la dalle écran et au GPU de votre appareil de Base.',
-    };
-  }
-  if (/debug\..*log|disableadblogs|enableadblogs|log\.tag|logd/.test(k)) {
-    return {
-      humanTitle: 'Journaux techniques (logs)',
-      humanWhy: 'Active ou masque des messages de diagnostic internes ; sans risque pour le matériel.',
-    };
-  }
-  if (/camera|cam\./.test(k)) {
-    return {
-      humanTitle: 'Appareil photo',
-      humanWhy: 'Indispensable pour que les capteurs photo du téléphone de Base fonctionnent correctement.',
-    };
-  }
-  if (/audio|volume|sound|dolby|voice/.test(k)) {
-    return {
-      humanTitle: 'Son & Audio',
-      humanWhy: 'Adapte les haut-parleurs, micros et Bluetooth audio au matériel de la Base.',
-    };
-  }
-  if (/media\.|codec|c2\.|omx/.test(k)) {
-    return {
-      humanTitle: 'Décodage vidéo / Multimédia',
-      humanWhy: 'S’aligne sur les puces vidéo matérielles du téléphone de Base.',
-    };
-  }
-  if (/wifi|bluetooth|bt\.|nfc|telephony|ril\.|radio|ims|net\./.test(k)) {
-    return {
-      humanTitle: 'Réseau / Wi-Fi / 4G-5G / Bluetooth',
-      humanWhy: 'Lié au modem et aux antennes de la ROM de Base (à reprendre en général depuis Base).',
-    };
-  }
-  if (/ui\.version|miui\.|hyperos|oplus\.version|rom\.version/.test(k)) {
-    return {
-      humanTitle: 'Version de l’interface ROM',
-      humanWhy: 'Identifie la surcouche logicielle (MIUI / HyperOS / custom ROM) de la Cible.',
-    };
-  }
-  if (/ro\.soc\.|soc\.model|hardware|board\.platform|chipname|platform|arch/.test(k)) {
-    return {
-      humanTitle: 'Processeur / carte mère (SoC)',
-      humanWhy: 'Doit correspondre au processeur réel du téléphone de Base.',
-    };
-  }
-  if (/fingerprint/.test(k)) {
-    return {
-      humanTitle: 'Empreinte d’identification ROM',
-      humanWhy: 'Sert à identifier la version logicielle (et influe sur Play Integrity / mises à jour).',
-    };
-  }
-  if (/model|device|brand|manufacturer|marketname|product\.name/.test(k)) {
-    return {
-      humanTitle: 'Nom / modèle du téléphone (Paramètres)',
-      humanWhy: 'C’est ce que vous voyez dans Paramètres > À propos du téléphone. Prendre la Base affiche votre vrai appareil (ex. tucana au lieu de raphael) sans casser la ROM.',
-    };
-  }
-  if (/security_patch/.test(k)) {
-    return {
-      humanTitle: 'Date du correctif de sécurité',
-      humanWhy: 'Information de sécurité exposée par la ROM.',
-    };
-  }
-  if (/debug\.|log\./.test(k)) {
-    return {
-      humanTitle: 'Réglage technique de diagnostic',
-      humanWhy: 'Sans impact majeur sur le matériel ; la valeur de la Cible est conservée par défaut.',
-    };
-  }
-  if (item.category === 'hardware') {
-    return {
-      humanTitle: 'Paramètre matériel / vendor',
-      humanWhy: 'Généralement lié au matériel de la Base (vendor conservé).',
-    };
-  }
-  if (item.category === 'identity') {
-    return {
-      humanTitle: 'Identité logicielle',
-      humanWhy: 'Décrit la ROM cible (nom, version, signature).',
-    };
-  }
-  if (item.status === 'only_base') {
-    return {
-      humanTitle: 'Présent uniquement dans la Base',
-      humanWhy: 'Ligne absente de la Cible : ajoutez-la seulement si elle est liée au matériel de votre téléphone.',
-    };
-  }
-  if (item.status === 'only_target') {
-    return {
-      humanTitle: 'Présent uniquement dans la Cible',
-      humanWhy: 'Fonction propre à la ROM cible : gardée par défaut.',
-    };
-  }
   return {
-    humanTitle: 'Paramètre système Android',
-    humanWhy:
-      item.recommendedDecision === 'use_base'
-        ? 'Conseillé de reprendre la Base pour rester compatible avec le matériel.'
-        : 'Conseillé de garder la Cible pour préserver les fonctions de la ROM.',
+    replacements,
+    additions,
+    changedKeysList: Array.from(changedSet),
   };
 }
 
-export function buildPropDiagnosticReport(
-  items: PropDiffItem[],
-  targetName: string,
-  baseName: string
-): string {
-  const diffs = items.filter((i) => i.status !== 'identical');
-  const conflicts = diffs.filter((i) => i.status === 'conflict');
-  const keptTarget = diffs.filter((i) => i.decision === 'keep_target');
-  const usedBase = diffs.filter((i) => i.decision === 'use_base');
-  const custom = diffs.filter((i) => i.decision === 'custom');
-  const protectedCount = items.filter((i) => i.protected).length;
+export function buildPartitionLineDiff(
+  partition: TargetPartitionName,
+  originalContent: string,
+  hits: PropTargetHit[]
+): { patchedContent: string; rows: LineDiffRow[]; modifiedCount: number; addedCount: number } {
+  const { replacements, additions } = buildPatchPayload(hits);
+  const partRepl = replacements[partition] ?? {};
+  const partAdd = additions[partition] ?? {};
+  const patchedContent = patchBuildPropContentExact(originalContent, partRepl, partAdd);
 
-  const lines: string[] = [
-    '=== RAPPORT MYPORTER — FUSION BUILD.PROP ===',
-    `Cible : ${targetName}`,
-    `Base  : ${baseName}`,
-    `Date  : ${new Date().toISOString()}`,
+  const origLines = originalContent.split(/\r?\n/);
+  const newLines = patchedContent.split(/\r?\n/);
+  const hitByLine = new Map<number, PropTargetHit>();
+  for (const h of hits) {
+    if (h.partition === partition && h.lineNumber > 0) {
+      hitByLine.set(h.lineNumber, h);
+    }
+  }
+
+  const rows: LineDiffRow[] = [];
+  let modifiedCount = 0;
+  let addedCount = 0;
+
+  for (let i = 0; i < Math.max(origLines.length, newLines.length); i++) {
+    const oldLine = origLines[i] ?? '';
+    const newLine = newLines[i] ?? '';
+    if (i >= origLines.length) {
+      if (newLine === '') continue;
+      addedCount += 1;
+      rows.push({
+        lineNumber: i + 1,
+        type: 'added',
+        key: newLine.split('=')[0],
+        oldLine: '',
+        newLine,
+        zone: 'only_base',
+      });
+    } else if (oldLine !== newLine) {
+      modifiedCount += 1;
+      const meta = hitByLine.get(i + 1);
+      rows.push({
+        lineNumber: i + 1,
+        type: 'modified',
+        key: meta?.key ?? oldLine.split('=')[0],
+        oldLine,
+        newLine,
+        zone: meta?.zone,
+      });
+    }
+  }
+
+  return { patchedContent, rows, modifiedCount, addedCount };
+}
+
+export function buildDiagnosticReport(
+  target: TargetProjectData,
+  radar: TargetRadarSummary,
+  profile: DeviceProfile,
+  hits: PropTargetHit[]
+): string {
+  const { changedKeysList } = buildPatchPayload(hits);
+  const lines = [
+    '=== RAPPORT MYPORTER — BUILD.PROP CHIRURGICAL ===',
+    `ROM Cible     : ${target.name} (${radar.detectedCodename ?? 'inconnu'} / ${radar.detectedModel ?? 'inconnu'})`,
+    `Android / SDK : ${radar.detectedAndroidVersion ?? '?'} (SDK ${radar.detectedSdk ?? '?'})`,
+    `Appareil Base : ${profile.brand} ${profile.model} (${profile.codename})`,
+    `Source Base   : ${profile.sourceLabel}${profile.sourceUrl ? ` — ${profile.sourceUrl}` : ''}`,
+    `Format        : 100 % original préservé (aucun commentaire ajouté, aucun réordonnancement)`,
     '',
-    `Total de propriétés lues : ${items.length}`,
-    `Écarts détectés          : ${diffs.length} (dont ${conflicts.length} valeurs différentes)`,
-    `Clés critiques protégées : ${protectedCount}`,
-    `Décisions -> Garder Cible : ${keptTarget.length} | Prendre Base : ${usedBase.length} | Manuel : ${custom.length}`,
+    `Clés protégées (verrouillées, anti-crash Setup Wizard) : ${hits.filter((h) => h.locked).length}`,
+    `Modifications actives : ${changedKeysList.length}`,
     '',
-    '--- DÉTAIL DES ÉCARTS ET DÉCISIONS ---',
   ];
 
-  for (const item of diffs) {
-    const info = explainPropForHumans(item);
-    const chosen =
-      item.decision === 'keep_target'
-        ? `CIBLE (${item.targetValue ?? 'absent'})`
-        : item.decision === 'use_base'
-          ? `BASE (${item.baseValue ?? 'absent'})`
-          : `MANUEL (${item.customValue ?? ''})`;
-    lines.push(
-      `[${item.partition}] ${item.key} — ${info.humanTitle}`,
-      `   Cible : ${item.targetValue ?? '(absent)'}`,
-      `   Base  : ${item.baseValue ?? '(absent)'}`,
-      `   Choix : ${chosen}`,
-      `   Note  : ${info.humanWhy}`,
-      ''
-    );
+  for (const h of hits) {
+    if (!h.enabled || h.locked) continue;
+    const val = h.customValue ?? h.proposedValue;
+    const loc = h.lineNumber > 0 ? `L${h.lineNumber}` : 'AJOUT';
+    lines.push(`  [${h.partition} · ${loc}] ${h.key}: ${h.currentValue}  ->  ${val}`);
   }
-  return lines.join('\n') + '\n';
+  lines.push('');
+  return lines.join('\n');
 }
