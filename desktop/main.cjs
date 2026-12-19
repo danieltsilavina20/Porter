@@ -1,5 +1,6 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, session } = require('electron');
 const { execFile } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 
 const ALLOWED_HELPER_ACTIONS = new Set([
@@ -12,14 +13,49 @@ const ALLOWED_HELPER_ACTIONS = new Set([
 
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('disable-dev-shm-usage');
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+}
+
+function logError(message) {
+  console.error(`[MyPorter] ${message}`);
+  try {
+    const logDir = app.getPath('userData');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.appendFileSync(
+      path.join(logDir, 'desktop.log'),
+      `[${new Date().toISOString()}] ${message}\n`
+    );
+  } catch {
+    // Ignore logging failures when filesystem is read-only
+  }
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      default:
+        return '&#39;';
+    }
+  });
 }
 
 function createMainWindow() {
+  const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
+
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1120,
     minHeight: 720,
+    show: false,
     title: 'MyPorter — Portage de custom ROM',
     backgroundColor: '#F4F5F7',
     autoHideMenuBar: true,
@@ -31,17 +67,60 @@ function createMainWindow() {
     },
   });
 
-  win.webContents.on('did-fail-load', (_event, code, desc, url) => {
-    console.error(`[MyPorter] did-fail-load (${code}): ${desc} @ ${url}`);
+  let shown = false;
+  const showOnce = () => {
+    if (!shown && !win.isDestroyed()) {
+      shown = true;
+      win.show();
+    }
+  };
+  const showTimer = setTimeout(showOnce, 3000);
+  win.once('ready-to-show', () => {
+    clearTimeout(showTimer);
+    showOnce();
+  });
+  win.on('closed', () => clearTimeout(showTimer));
+
+  const showLoadError = (details) => {
+    logError(details);
+    showOnce();
+    if (win.isDestroyed()) return;
+    const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>MyPorter — Erreur de chargement</title></head><body style="font-family:system-ui,sans-serif;background:#F4F5F7;color:#111827;padding:48px;"><div style="max-width:640px;margin:0 auto;background:#FFFFFF;border:1px solid #E5E7EB;border-radius:10px;padding:24px;"><h1 style="margin:0 0 8px;font-size:18px;">Impossible de charger l'interface MyPorter</h1><p style="margin:0 0 12px;color:#4B5563;font-size:14px;">Vérifiez que vous utilisez la dernière version du paquet .deb.</p><pre style="margin:0;padding:12px;background:#F9FAFB;border:1px solid #E5E7EB;border-radius:6px;font-size:12px;white-space:pre-wrap;color:#991B1B;">${escapeHtml(details)}</pre></div></body></html>`;
+    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+  };
+
+  win.webContents.on('did-fail-load', (_event, code, desc, url, isMainFrame) => {
+    const msg = `did-fail-load (${code}): ${desc} @ ${url}`;
+    if (isMainFrame && code !== -3) {
+      showLoadError(msg);
+    } else if (code !== -3) {
+      logError(msg);
+    }
   });
   win.webContents.on('render-process-gone', (_event, details) => {
-    console.error(`[MyPorter] render-process-gone: ${details.reason} (exit ${details.exitCode})`);
+    logError(`render-process-gone: ${details.reason} (exit ${details.exitCode})`);
+  });
+  win.webContents.on('console-message', (event, level, message, line, sourceId) => {
+    const isDetailsObj = typeof event === 'object' && event !== null && typeof event.message === 'string';
+    const lvl = isDetailsObj ? event.level : level;
+    const isError = lvl === 'error' || (typeof lvl === 'number' && lvl >= 3);
+    if (isError) {
+      const msg = isDetailsObj ? event.message : message;
+      const src = isDetailsObj ? event.sourceId : sourceId;
+      const ln = isDetailsObj ? event.lineNumber : line;
+      logError(`renderer-error: ${msg} (${src}:${ln})`);
+    }
   });
 
-  if (process.env.VITE_DEV_SERVER_URL) {
-    win.loadURL(process.env.VITE_DEV_SERVER_URL);
+  if (isDev) {
+    win.loadURL(process.env.VITE_DEV_SERVER_URL).catch((err) => {
+      showLoadError(`loadURL failed: ${err && err.message ? err.message : String(err)}`);
+    });
   } else {
-    win.loadFile(path.join(__dirname, '../dist/index.html'));
+    const indexPath = path.join(__dirname, '../dist/index.html');
+    win.loadFile(indexPath).catch((err) => {
+      showLoadError(`loadFile failed (${indexPath}): ${err && err.message ? err.message : String(err)}`);
+    });
   }
 }
 
@@ -83,6 +162,13 @@ ipcMain.handle('myporter:run-privileged', async (_event, payload) => {
 });
 
 app.whenReady().then(() => {
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    // Guarantee instant 100% offline startup (avoid DNS/HTTPS timeouts from external fonts)
+    session.defaultSession.webRequest.onBeforeRequest(
+      { urls: ['http://*/*', 'https://*/*'] },
+      (_details, callback) => callback({ cancel: true })
+    );
+  }
   createMainWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
