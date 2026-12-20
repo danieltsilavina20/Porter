@@ -77,13 +77,13 @@ const IDENTITY_DEVICE_REGEX =
   /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.device$|^ro\.build\.product$|^ro\.(lineage|lunaris|crdroid|evolution|pixel|aospa|derp|cherish|arrow|spark|rising|project|havoc|corvus|matrixx|superior|alphadroid|bliss)\.device$/i;
 
 const IDENTITY_MODEL_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.(model|marketname)$/i;
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.(model|marketname|device_name)$|^ro\.(vendor|odm)\.product\.(model|marketname)$|^persist\.sys\.device_name$|^bluetooth\.device\.default_name$|^vendor\.usb\.product_string$/i;
 
 const IDENTITY_NAME_REGEX =
   /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.name$/i;
 
 const IDENTITY_BRAND_REGEX =
-  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.(brand|manufacturer)$/i;
+  /^ro\.product(\.(system|system_ext|product|vendor|odm|vendor_dlkm|system_dlkm|odm_dlkm))?\.(brand|manufacturer)$|^ro\.(vendor|odm)\.product\.(brand|manufacturer)$/i;
 
 const IDENTITY_FLAVOR_REGEX = /^ro\.build\.flavor$/i;
 const IDENTITY_DESC_REGEX = /^ro\.build\.description$/i;

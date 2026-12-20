@@ -6,7 +6,7 @@ import {
   InitScanResult,
   TargetProjectData,
 } from '../types/myporter';
-import { byteLengthUtf8 } from '../engine/initPatcher';
+import { byteLengthUtf8, selectActiveInitEntries } from '../engine/initPatcher';
 
 interface InitPatchCardProps {
   target: TargetProjectData;
@@ -73,13 +73,14 @@ export function InitPatchCard({
   const hasOverLimit = visibleEntries.some(
     (e) => e.enabled && byteLengthUtf8(e.newValue) > e.maxBytes
   );
-  const activeValidCount = visibleEntries.filter(
-    (e) =>
-      e.enabled &&
-      e.newValue.length > 0 &&
-      e.newValue !== e.oldValue &&
-      byteLengthUtf8(e.newValue) <= e.maxBytes
+  const activeValidCount = selectActiveInitEntries(
+    initMode,
+    initKeyEntries,
+    initValueEntries
   ).length;
+  const modelFallbackEntries = initValueEntries.filter((e) =>
+    /^(mi 9t pro|mi 9t|redmi k20 pro|redmi k20)$/i.test(e.oldValue)
+  );
 
   const isDesktopProjectWithInit =
     isDesktop &&
@@ -240,7 +241,7 @@ export function InitPatchCard({
           </div>
 
           {initMode === 'neutralize' ? (
-            visibleEntries.length === 0 ? (
+            visibleEntries.length === 0 && modelFallbackEntries.length === 0 ? (
               <div className="px-4 py-5 text-[12.5px] text-[#6B7280]">
                 Aucune clé autonome de <span className="font-mono">libinit</span> trouvée dans ce fichier. Essayez l’onglet <strong>Remplacer les valeurs</strong>.
               </div>
@@ -249,6 +250,16 @@ export function InitPatchCard({
                 {modelBrandKeys.length > 0 && (
                   <div className="divide-y divide-[#F0F1F3]">
                     {modelBrandKeys.map(renderEntryRow)}
+                  </div>
+                )}
+                {modelFallbackEntries.length > 0 && (
+                  <div className="border-t border-[#E5E7EB]">
+                    <div className="px-4 py-2 bg-[#F9FAFB] text-[12px] text-[#4B5563]">
+                      Double sécurité : valeurs modèle autonomes aussi remplacées si <span className="font-mono">set_ro_build_prop</span> est utilisé
+                    </div>
+                    <div className="divide-y divide-[#F0F1F3]">
+                      {modelFallbackEntries.map(renderEntryRow)}
+                    </div>
                   </div>
                 )}
                 {otherKeys.length > 0 && (

@@ -44,6 +44,7 @@ interface KeySpec {
   category: Exclude<InitPatchCategory, 'value_replace'>;
   label: string;
   defaultSafeOnly?: boolean;
+  maxAutoRefs?: number;
 }
 
 function buildLibinitKeySpecs(): KeySpec[] {
@@ -83,6 +84,24 @@ function buildLibinitKeySpecs(): KeySpec[] {
     });
   }
 
+  // Additional vendor/odm/device_name keys seen in Xiaomi/LineageOS libinit
+  for (const [oldKey, newKey, label] of [
+    ['ro.vendor.product.model', 'ro.xendor.product.model', 'Empêche libinit d’écraser le modèle vendor.'],
+    ['ro.vendor.product.marketname', 'ro.xendor.product.marketname', 'Empêche libinit d’écraser le marketname vendor.'],
+    ['ro.vendor.product.brand', 'ro.xendor.product.brand', 'Empêche libinit d’écraser la marque vendor.'],
+    ['ro.vendor.product.manufacturer', 'ro.xendor.product.manufacturer', 'Empêche libinit d’écraser le fabricant vendor.'],
+    ['ro.odm.product.model', 'ro.xdm.product.model', 'Empêche libinit d’écraser le modèle odm.'],
+    ['ro.odm.product.marketname', 'ro.xdm.product.marketname', 'Empêche libinit d’écraser le marketname odm.'],
+    ['ro.odm.product.brand', 'ro.xdm.product.brand', 'Empêche libinit d’écraser la marque odm.'],
+    ['ro.odm.product.manufacturer', 'ro.xdm.product.manufacturer', 'Empêche libinit d’écraser le fabricant odm.'],
+    ['ro.product.mod_device', 'ro.xroduct.mod_device', 'Empêche libinit de forcer mod_device (ex. raphael_global).'],
+    ['ro.product.system.device_name', 'ro.xroduct.system.device_name', 'Empêche libinit d’écraser device_name système.'],
+    ['ro.product.device_name', 'ro.xroduct.device_name', 'Empêche libinit d’écraser device_name global.'],
+    ['persist.sys.device_name', 'persist.sys.device_namx', 'Empêche libinit d’écraser persist.sys.device_name.'],
+  ] as const) {
+    add({ oldKey, newKey, category: 'model_brand', label });
+  }
+
   // Dynamic C++ suffixes commonly concatenated with "ro.product." + source
   add({
     oldKey: '.marketname',
@@ -90,6 +109,7 @@ function buildLibinitKeySpecs(): KeySpec[] {
     category: 'model_brand',
     label: 'Suffixe dynamique libinit pour marketname — laisse build.prop définir le nom commercial.',
     defaultSafeOnly: true,
+    maxAutoRefs: 2,
   });
   add({
     oldKey: '.model',
@@ -97,6 +117,7 @@ function buildLibinitKeySpecs(): KeySpec[] {
     category: 'model_brand',
     label: 'Suffixe dynamique libinit pour model — à n’activer que si peu référencé dans init.',
     defaultSafeOnly: true,
+    maxAutoRefs: 2,
   });
   add({
     oldKey: '.brand',
@@ -104,6 +125,7 @@ function buildLibinitKeySpecs(): KeySpec[] {
     category: 'model_brand',
     label: 'Suffixe dynamique libinit pour brand — à n’activer que si peu référencé dans init.',
     defaultSafeOnly: true,
+    maxAutoRefs: 2,
   });
   add({
     oldKey: '.manufacturer',
@@ -111,6 +133,42 @@ function buildLibinitKeySpecs(): KeySpec[] {
     category: 'model_brand',
     label: 'Suffixe dynamique libinit pour manufacturer.',
     defaultSafeOnly: true,
+    maxAutoRefs: 2,
+  });
+
+  // Un-dotted keys emitted by set_ro_build_prop("marketname"/"model", ...) in LineageOS libinit.
+  // Never add "ro.product." (shared with ro.product.cpu.abi).
+  add({
+    oldKey: 'marketname',
+    newKey: 'marketnamx',
+    category: 'model_brand',
+    label: 'Clé set_ro_build_prop("marketname", …) — laisse build.prop définir le nom commercial.',
+    defaultSafeOnly: true,
+    maxAutoRefs: 2,
+  });
+  add({
+    oldKey: 'model',
+    newKey: 'modex',
+    category: 'model_brand',
+    label: 'Clé set_ro_build_prop("model", …) — activée automatiquement uniquement si 1 seule réf. ARM64.',
+    defaultSafeOnly: true,
+    maxAutoRefs: 1,
+  });
+  add({
+    oldKey: 'brand',
+    newKey: 'branx',
+    category: 'model_brand',
+    label: 'Clé set_ro_build_prop("brand", …) — activée automatiquement uniquement si 1 seule réf. ARM64.',
+    defaultSafeOnly: true,
+    maxAutoRefs: 1,
+  });
+  add({
+    oldKey: 'manufacturer',
+    newKey: 'manufacturex',
+    category: 'model_brand',
+    label: 'Clé set_ro_build_prop("manufacturer", …) — activée automatiquement uniquement si 1 seule réf. ARM64.',
+    defaultSafeOnly: true,
+    maxAutoRefs: 1,
   });
 
   add({
@@ -412,6 +470,21 @@ function fitSuggestionToBytes(preferred: string, maxBytes: number): {
       note: `Espaces retirés pour tenir dans la limite stricte de ${maxBytes} octets.`,
     };
   }
+  const withoutBrand = clean.replace(/^(xiaomi|redmi|poco)\s+/i, '').trim();
+  const compactWithoutBrand = withoutBrand.replace(/\s+/g, '');
+  if (compactWithoutBrand && byteLengthUtf8(compactWithoutBrand) <= maxBytes) {
+    return {
+      value: compactWithoutBrand,
+      note: `Raccourci compact sans marque (${byteLengthUtf8(compactWithoutBrand)}/${maxBytes} o) pour remplacer le libellé codé en dur.`,
+    };
+  }
+  const withoutMi = withoutBrand.replace(/^mi\s+/i, '').replace(/\s+/g, '');
+  if (withoutMi && byteLengthUtf8(withoutMi) <= maxBytes) {
+    return {
+      value: withoutMi,
+      note: `Raccourci compact (${byteLengthUtf8(withoutMi)}/${maxBytes} o) pour tenir dans l’emplacement ELF.`,
+    };
+  }
   return {
     value: '',
     note: `« ${clean} » (${byteLengthUtf8(clean)} octets) dépasse la place disponible (${maxBytes} octets). Saisissez une variante ≤ ${maxBytes} octets.`,
@@ -618,12 +691,18 @@ export function scanInitBinary(
 
   const keyEntries: InitPatchEntry[] = foundKeySpecs.map(({ spec, offsets, vaddrs }) => {
     const refs = sumRefs(vaddrs);
-    const isGenericSuffix = spec.oldKey.startsWith('.');
-    const risk = classifyRefRisk(refs, refAnalysis, isGenericSuffix);
+    const isGenericBare =
+      spec.oldKey.startsWith('.') ||
+      spec.oldKey === 'model' ||
+      spec.oldKey === 'brand' ||
+      spec.oldKey === 'manufacturer' ||
+      spec.oldKey === 'marketname';
+    const risk = classifyRefRisk(refs, refAnalysis, isGenericBare);
+    const maxAuto = spec.maxAutoRefs ?? 2;
     const defaultEnabled =
       spec.category === 'model_brand' &&
       risk === 'safe' &&
-      (!spec.defaultSafeOnly || (refs !== undefined && refs <= 2));
+      (!spec.defaultSafeOnly || (refs !== undefined && refs <= maxAuto));
     return {
       id: `key:${spec.oldKey}`,
       oldValue: spec.oldKey,
@@ -680,11 +759,18 @@ export function hydrateInitSlotSuggestions(
   return slots.map((slot) => {
     const keySpec = specMap.get(slot.oldValue);
     if (keySpec) {
-      const risk = slot.refRisk ?? (keySpec.oldKey.startsWith('.') ? 'caution' : 'safe');
+      const isGenericBare =
+        keySpec.oldKey.startsWith('.') ||
+        keySpec.oldKey === 'model' ||
+        keySpec.oldKey === 'brand' ||
+        keySpec.oldKey === 'manufacturer' ||
+        keySpec.oldKey === 'marketname';
+      const risk = slot.refRisk ?? (isGenericBare ? 'caution' : 'safe');
+      const maxAuto = keySpec.maxAutoRefs ?? 2;
       const enabled =
         keySpec.category === 'model_brand' &&
         risk === 'safe' &&
-        (!keySpec.defaultSafeOnly || (slot.refCount !== undefined && slot.refCount <= 2));
+        (!keySpec.defaultSafeOnly || (slot.refCount !== undefined && slot.refCount <= maxAuto));
       return {
         ...slot,
         newValue: keySpec.newKey,
@@ -795,3 +881,31 @@ export function patchInitBinary(
 
   return { bytes: out, appliedEntries, replacedOccurrences };
 }
+
+/**
+ * Single source of truth for active init patch entries.
+ * In "neutralize" mode, ALSO includes standalone display-model values (e.g. "Mi 9T Pro")
+ * as defense-in-depth against libinit binaries using set_ro_build_prop("model", "Mi 9T Pro").
+ */
+export function selectActiveInitEntries(
+  mode: 'neutralize' | 'replace',
+  keyEntries: InitPatchEntry[],
+  valueEntries: InitPatchEntry[]
+): InitPatchEntry[] {
+  const isValid = (e: InitPatchEntry) =>
+    e.enabled &&
+    e.newValue.length > 0 &&
+    e.newValue !== e.oldValue &&
+    byteLengthUtf8(e.newValue) <= e.maxBytes;
+
+  if (mode === 'replace') {
+    return valueEntries.filter(isValid);
+  }
+  const modelFallback = valueEntries.filter(
+    (e) =>
+      isValid(e) &&
+      STANDALONE_MODEL_CANDIDATES.some((m) => m.toLowerCase() === e.oldValue.toLowerCase())
+  );
+  return [...keyEntries.filter(isValid), ...modelFallback];
+}
+

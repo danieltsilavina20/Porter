@@ -804,6 +804,9 @@ _LIBINIT_MARKER_BYTES = (
     b"bluetooth.device.default_name",
     b"vendor.usb.product_string",
     b"ro.product.marketname",
+    b"ro.vendor.product.model",
+    b"ro.product.mod_device",
+    b"persist.sys.device_name",
     b"Mi 9T Pro",
     b"Mi 9T",
     b"Redmi K20 Pro",
@@ -850,10 +853,28 @@ def _build_libinit_key_specs() -> List[Tuple[str, str, str]]:
         _add(f"ro.product.{ns}marketname", f"ro.xroduct.{ns}marketname", "model_brand")
         _add(f"ro.product.{ns}brand", f"ro.xroduct.{ns}brand", "model_brand")
         _add(f"ro.product.{ns}manufacturer", f"ro.xroduct.{ns}manufacturer", "model_brand")
+    _add("ro.vendor.product.model", "ro.xendor.product.model", "model_brand")
+    _add("ro.vendor.product.marketname", "ro.xendor.product.marketname", "model_brand")
+    _add("ro.vendor.product.brand", "ro.xendor.product.brand", "model_brand")
+    _add("ro.vendor.product.manufacturer", "ro.xendor.product.manufacturer", "model_brand")
+    _add("ro.odm.product.model", "ro.xdm.product.model", "model_brand")
+    _add("ro.odm.product.marketname", "ro.xdm.product.marketname", "model_brand")
+    _add("ro.odm.product.brand", "ro.xdm.product.brand", "model_brand")
+    _add("ro.odm.product.manufacturer", "ro.xdm.product.manufacturer", "model_brand")
+    _add("ro.product.mod_device", "ro.xroduct.mod_device", "model_brand")
+    _add("ro.product.system.device_name", "ro.xroduct.system.device_name", "model_brand")
+    _add("ro.product.device_name", "ro.xroduct.device_name", "model_brand")
+    _add("persist.sys.device_name", "persist.sys.device_namx", "model_brand")
     _add(".marketname", ".marketnamx", "model_brand")
     _add(".model", ".modex", "model_brand")
     _add(".brand", ".branx", "model_brand")
     _add(".manufacturer", ".manufacturex", "model_brand")
+    # set_ro_build_prop("marketname"/"model", ...) compiles to un-dotted C strings.
+    # Never include "ro.product." here because it is shared with ro.product.cpu.abi.
+    _add("marketname", "marketnamx", "model_brand")
+    _add("model", "modex", "model_brand")
+    _add("brand", "branx", "model_brand")
+    _add("manufacturer", "manufacturex", "model_brand")
     _add("bluetooth.device.default_name", "bluetooth.device.default_namx", "model_brand")
     _add("vendor.usb.product_string", "vendor.usb.product_strinx", "model_brand")
     for ns in _LIBINIT_NAMESPACES:
@@ -1016,14 +1037,16 @@ def _discover_init_binaries(project_dir: Path) -> List[str]:
             and not (is_root and (d == "config" or d.startswith("OUT_") or d.endswith("_OUT")))
             and not (Path(dirpath) / d).is_symlink()
         )
-        if "init" not in filenames:
-            continue
-        if rel_dir.name != "bin":
-            continue
-        _add(str(rel_dir / "init"))
+        if rel_dir.name == "bin" and "init" in filenames:
+            _add(str(rel_dir / "init"))
+        if rel_dir.name in ("lib64", "lib"):
+            for fname in filenames:
+                low = fname.lower()
+                if low.startswith("libinit") and low.endswith(".so"):
+                    _add(str(rel_dir / fname))
 
-    # Prioritize system/init paths first
-    found.sort(key=lambda r: (0 if "system" in r else 1, r.count("/"), r))
+    # Prioritize system/init paths first, then libinit*.so
+    found.sort(key=lambda r: (0 if "system" in r else 1, 0 if r.endswith("/init") else 1, r.count("/"), r))
     return found
 
 
@@ -1035,6 +1058,7 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
     with ELF64 AArch64 reference counts.
     """
     candidates = _discover_init_binaries(project_dir)
+    fallback_result: Optional[Dict] = None
     for rel in candidates:
         candidate = project_dir / rel
         try:
@@ -1153,7 +1177,9 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
                 item["refCount"] = rc
                 item["refRisk"] = "safe" if rc <= 2 else ("caution" if rc <= 4 else "high")
             else:
-                item["refRisk"] = "caution" if item["oldValue"].startswith(".") else "safe"
+                ov = item["oldValue"]
+                is_bare = ov.startswith(".") or ov in ("model", "brand", "manufacturer", "marketname")
+                item["refRisk"] = "caution" if is_bare else "safe"
             slots.append(item)
 
         has_model_or_miui = any(
@@ -1164,11 +1190,14 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
             "bluetooth.device.default_name",
             "vendor.usb.product_string",
             "ro.product.marketname",
+            "ro.vendor.product.model",
+            "ro.product.mod_device",
+            "persist.sys.device_name",
         }
         has_override_keys = any(k in override_keys for k in found)
 
         if has_model_or_miui or has_override_keys or any(s["category"] == "value_replace" for s in slots):
-            return {
+            result = {
                 "detected": True,
                 "binaryPath": "/" + rel.replace("system/system/", "system/"),
                 "relativePath": rel,
@@ -1177,6 +1206,13 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
                 "hasOverrides": True,
                 "slots": slots,
             }
+            if has_model_or_miui:
+                return result
+            if fallback_result is None:
+                fallback_result = result
+
+    if fallback_result is not None:
+        return fallback_result
 
     return {
         "detected": False,

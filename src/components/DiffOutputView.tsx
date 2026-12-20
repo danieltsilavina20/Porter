@@ -20,6 +20,7 @@ import {
   TARGET_PARTITIONS,
   buildPartitionLineDiff,
 } from '../engine/propEngine';
+import { selectActiveInitEntries } from '../engine/initPatcher';
 import { downloadTextFile } from '../utils/download';
 import { InitPatchCard } from './InitPatchCard';
 
@@ -102,10 +103,10 @@ export function DiffOutputView({
     0
   );
 
-  const activeInitCount = useMemo(() => {
-    const list = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
-    return list.filter((e) => e.enabled && e.newValue.length > 0 && e.newValue !== e.oldValue).length;
-  }, [initMode, initKeyEntries, initValueEntries]);
+  const activeInitCount = useMemo(
+    () => selectActiveInitEntries(initMode, initKeyEntries, initValueEntries).length,
+    [initMode, initKeyEntries, initValueEntries]
+  );
 
   const firstChangedPart = availablePartitions.find(
     (p) => (diffsByPart[p]?.modifiedCount ?? 0) + (diffsByPart[p]?.addedCount ?? 0) > 0
@@ -176,11 +177,16 @@ export function DiffOutputView({
         <div className="rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[13px] text-[#166534]">
           <div>
             <div className="font-semibold">
-              {lastSuccess.changedCount} ligne(s) modifiée(s) — format original préservé.
+              {lastSuccess.changedCount} modification(s) appliquée(s) ({lastSuccess.label}) — format original préservé.
             </div>
             <div className="mt-0.5 font-mono text-[12px] break-all">
               {lastSuccess.outputDir}
             </div>
+            {lastSuccess.outputMode === 'out' && isDesktop && (
+              <div className="mt-1 text-[12px] text-[#15803D]">
+                Pensez à copier le contenu du dossier OUT dans votre projet MIO Kitchen avant de repacker la ROM.
+              </div>
+            )}
           </div>
           {isDesktop && (
             <button

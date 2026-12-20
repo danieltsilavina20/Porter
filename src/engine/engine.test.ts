@@ -23,6 +23,7 @@ import {
 import {
   patchInitBinary,
   scanInitBinary,
+  selectActiveInitEntries,
 } from './initPatcher';
 
 test('buildTargetRadar detects all 4 raphael partitions including system_dlkm, bluejay_beta spoof and sm8150', () => {
@@ -373,3 +374,87 @@ test('ELF64 AArch64 scanner decodes ADRP+ADD refs and neutralizes only Model & B
   assert.ok(patchedRodata.includes('\0ro.product.device\0'), 'device key stays intact');
   assert.ok(patchedRodata.includes('\0ro.product.cpu.abi\0'), 'cpu.abi stays intact');
 });
+
+test('neutralize mode combines key redirection with standalone Mi 9T Pro fallback and covers vendor/odm/mod_device', () => {
+  // Minimal ELF64 AArch64 image simulating set_ro_build_prop("model", "Mi 9T Pro", true)
+  const img = new Uint8Array(0x2200);
+  const dv = new DataView(img.buffer);
+  img.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(18, 183, true);
+  dv.setBigUint64(32, 64n, true);
+  dv.setUint16(54, 56, true);
+  dv.setUint16(56, 2, true);
+  dv.setUint32(64, 1, true);
+  dv.setUint32(68, 5, true);
+  dv.setBigUint64(72, 0x1000n, true);
+  dv.setBigUint64(80, 0x1000n, true);
+  dv.setBigUint64(96, 0x100n, true);
+  const ph1 = 64 + 56;
+  dv.setUint32(ph1, 1, true);
+  dv.setUint32(ph1 + 4, 4, true);
+  dv.setBigUint64(ph1 + 8, 0x2000n, true);
+  dv.setBigUint64(ph1 + 16, 0x2000n, true);
+  dv.setBigUint64(ph1 + 32, 0x200n, true);
+
+  const rodataStr =
+    '\0ro.product.\0model\0marketname\0ro.vendor.product.model\0ro.product.mod_device\0Mi 9T Pro\0';
+  img.set(new TextEncoder().encode(rodataStr), 0x2000);
+
+  const modelBareOff = 0x2001 + 'ro.product.'.length + 1;
+  const encodeAdrp = (rd: number, immPages: number) => {
+    const imm21 = immPages & 0x1fffff;
+    return (0x90000000 | ((imm21 & 0x3) << 29) | (((imm21 >>> 2) & 0x7ffff) << 5) | (rd & 0x1f)) >>> 0;
+  };
+  const encodeAddImm = (rd: number, rn: number, imm12: number) =>
+    (0x91000000 | ((imm12 & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)) >>> 0;
+
+  // Give bare "model" 1 single ARM64 ref
+  dv.setUint32(0x1000, encodeAdrp(0, 1), true);
+  dv.setUint32(0x1004, encodeAddImm(0, 0, modelBareOff & 0xfff), true);
+
+  const proProfile = {
+    ...TUCANA_DEVICE_PROFILE,
+    model: 'Xiaomi Mi Note 10 Pro',
+    marketName: 'Xiaomi Mi Note 10 Pro',
+  };
+  const scan = scanInitBinary(img, proProfile, 'init');
+
+  // ro.product. must NEVER be offered as a patch key (would break ro.product.cpu.abi)
+  assert.equal(scan.keyEntries.find((k) => k.oldValue === 'ro.product.'), undefined);
+  assert.ok(scan.keyEntries.find((k) => k.oldValue === 'ro.vendor.product.model')?.enabled);
+  assert.ok(scan.keyEntries.find((k) => k.oldValue === 'ro.product.mod_device')?.enabled);
+  assert.equal(scan.keyEntries.find((k) => k.oldValue === 'model')?.enabled, true);
+
+  // Compact suggestion for 9-byte "Mi 9T Pro" slot when profile is "Xiaomi Mi Note 10 Pro"
+  const modelVal = scan.entries.find((e) => e.oldValue === 'Mi 9T Pro')!;
+  assert.equal(modelVal.newValue, 'Note10Pro');
+
+  const combined = selectActiveInitEntries('neutralize', scan.keyEntries, scan.entries);
+  assert.ok(combined.some((e) => e.oldValue === 'ro.vendor.product.model'));
+  assert.ok(combined.some((e) => e.oldValue === 'ro.product.mod_device'));
+  assert.ok(combined.some((e) => e.oldValue === 'Mi 9T Pro' && e.newValue === 'Note10Pro'));
+
+  const patched = patchInitBinary(img, combined);
+  assert.equal(patched.bytes.byteLength, img.byteLength);
+  const patchedText = new TextDecoder('ascii').decode(patched.bytes.slice(0x2000, 0x2100));
+  assert.ok(patchedText.includes('\0ro.product.\0'), 'ro.product. prefix must stay intact');
+  assert.ok(patchedText.includes('\0ro.xendor.product.model\0'));
+  assert.ok(patchedText.includes('\0ro.xroduct.mod_device\0'));
+  assert.ok(patchedText.includes('\0Note10Pro\0'));
+  assert.ok(!patchedText.includes('\0Mi 9T Pro\0'));
+
+  // Verify build.prop catches ro.vendor.product.model & bluetooth.device.default_name
+  const bpHits = buildSurgicalPlan(
+    {
+      ...PRELOADED_TARGET_USER_AUDIT,
+      rawBuildProps: {
+        vendor: 'ro.vendor.product.model=Mi 9T Pro\nbluetooth.device.default_name=Mi 9T Pro\n',
+      },
+    },
+    proProfile,
+    null
+  );
+  assert.ok(bpHits.some((h) => h.key === 'ro.vendor.product.model' && h.enabled));
+  assert.ok(bpHits.some((h) => h.key === 'bluetooth.device.default_name' && h.enabled));
+});
+

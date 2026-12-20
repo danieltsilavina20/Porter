@@ -37,10 +37,10 @@ import {
   patchBuildPropContentExact,
 } from './engine/propEngine';
 import {
-  byteLengthUtf8,
   hydrateInitSlotSuggestions,
   patchInitBinary,
   scanInitBinary,
+  selectActiveInitEntries,
 } from './engine/initPatcher';
 import {
   extractDeviceTreeFromFiles,
@@ -406,16 +406,11 @@ export function App() {
     try {
       if (isDesktop && target.sourceType === 'mio-kitchen' && window.myporterDesktop) {
         const defaultOut = target.path.replace(/\/+$/, '') + '_OUT';
-        const activeInitList = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
-        const validInitReplacements = activeInitList
-          .filter(
-            (e) =>
-              e.enabled &&
-              e.newValue.length > 0 &&
-              e.newValue !== e.oldValue &&
-              byteLengthUtf8(e.newValue) <= e.maxBytes
-          )
-          .map((e) => ({ oldValue: e.oldValue, newValue: e.newValue }));
+        const validInitReplacements = selectActiveInitEntries(
+          initMode,
+          initKeyEntries,
+          initValueEntries
+        ).map((e) => ({ oldValue: e.oldValue, newValue: e.newValue }));
         const res = await window.myporterDesktop.applyBuildProp(
           target.path,
           {
@@ -815,7 +810,11 @@ export function App() {
                   if (!initBytes) return;
                   setInitError(null);
                   try {
-                    const activeList = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
+                    const activeList = selectActiveInitEntries(
+                      initMode,
+                      initKeyEntries,
+                      initValueEntries
+                    );
                     const res = patchInitBinary(initBytes, activeList);
                     const outName = initScan?.fileName || 'init';
                     downloadBinaryFile(outName, res.bytes, 'application/octet-stream');
