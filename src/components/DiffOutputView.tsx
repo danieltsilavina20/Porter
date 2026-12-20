@@ -7,6 +7,9 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import {
+  InitPatchEntry,
+  InitPatchMode,
+  InitScanResult,
   OutputMode,
   PropTargetHit,
   TargetPartitionName,
@@ -18,9 +21,11 @@ import {
   buildPartitionLineDiff,
 } from '../engine/propEngine';
 import { downloadTextFile } from '../utils/download';
+import { InitPatchCard } from './InitPatchCard';
 
 interface DiffOutputViewProps {
   target: TargetProjectData;
+  profileCodename: string;
   hits: PropTargetHit[];
   outputMode: OutputMode;
   isDesktop: boolean;
@@ -28,15 +33,28 @@ interface DiffOutputViewProps {
   trials: TrialRecord[];
   lastError: string | null;
   lastSuccess: TrialRecord | null;
+  initMode: InitPatchMode;
+  initScan: InitScanResult | null;
+  initKeyEntries: InitPatchEntry[];
+  initValueEntries: InitPatchEntry[];
+  initError: string | null;
+  hasInitBytes: boolean;
+  onChangeInitMode: (mode: InitPatchMode) => void;
+  onImportInitFile: (files: FileList | null) => void;
+  onToggleInitEntry: (id: string) => void;
+  onUpdateInitEntryValue: (id: string, value: string) => void;
+  onDownloadPatchedInit: () => void;
   onChangeOutputMode: (mode: OutputMode) => void;
   onApply: () => void;
   onOpenFolder: (path: string) => void;
   onRestoreTrial: (trial: TrialRecord) => void;
+  onDownloadResetpropModule: () => void;
   onDownloadReport: () => void;
 }
 
 export function DiffOutputView({
   target,
+  profileCodename,
   hits,
   outputMode,
   isDesktop,
@@ -44,10 +62,22 @@ export function DiffOutputView({
   trials,
   lastError,
   lastSuccess,
+  initMode,
+  initScan,
+  initKeyEntries,
+  initValueEntries,
+  initError,
+  hasInitBytes,
+  onChangeInitMode,
+  onImportInitFile,
+  onToggleInitEntry,
+  onUpdateInitEntryValue,
+  onDownloadPatchedInit,
   onChangeOutputMode,
   onApply,
   onOpenFolder,
   onRestoreTrial,
+  onDownloadResetpropModule,
   onDownloadReport,
 }: DiffOutputViewProps) {
   const availablePartitions = useMemo(
@@ -71,6 +101,11 @@ export function DiffOutputView({
     (sum, p) => sum + (diffsByPart[p]?.modifiedCount ?? 0) + (diffsByPart[p]?.addedCount ?? 0),
     0
   );
+
+  const activeInitCount = useMemo(() => {
+    const list = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
+    return list.filter((e) => e.enabled && e.newValue.length > 0 && e.newValue !== e.oldValue).length;
+  }, [initMode, initKeyEntries, initValueEntries]);
 
   const firstChangedPart = availablePartitions.find(
     (p) => (diffsByPart[p]?.modifiedCount ?? 0) + (diffsByPart[p]?.addedCount ?? 0) > 0
@@ -112,7 +147,7 @@ export function DiffOutputView({
           <button
             type="button"
             onClick={onApply}
-            disabled={isApplying || totalModified === 0}
+            disabled={isApplying || (totalModified === 0 && !(isDesktop && activeInitCount > 0))}
             className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2.5 text-[13.5px] font-medium text-white hover:bg-[#1D4ED8] disabled:bg-[#93C5FD] whitespace-nowrap cursor-pointer"
           >
             <CheckCircle2 className="h-4 w-4" />
@@ -120,7 +155,11 @@ export function DiffOutputView({
               {isApplying
                 ? 'Application…'
                 : isDesktop
-                  ? 'Appliquer les modifications'
+                  ? activeInitCount > 0
+                    ? totalModified > 0
+                      ? 'Appliquer (build.prop + init)'
+                      : 'Patcher init sur place'
+                    : 'Appliquer les modifications'
                   : 'Exporter les build.prop'}
             </span>
           </button>
@@ -155,6 +194,24 @@ export function DiffOutputView({
           )}
         </div>
       )}
+
+      <InitPatchCard
+        target={target}
+        profileCodename={profileCodename}
+        isDesktop={isDesktop}
+        initMode={initMode}
+        initScan={initScan}
+        initKeyEntries={initKeyEntries}
+        initValueEntries={initValueEntries}
+        initError={initError}
+        hasInitBytes={hasInitBytes}
+        onChangeInitMode={onChangeInitMode}
+        onImportInitFile={onImportInitFile}
+        onToggleEntry={onToggleInitEntry}
+        onUpdateEntryValue={onUpdateInitEntryValue}
+        onDownloadPatchedInit={onDownloadPatchedInit}
+        onDownloadResetpropModule={onDownloadResetpropModule}
+      />
 
       {/* Diff viewer */}
       <section className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">

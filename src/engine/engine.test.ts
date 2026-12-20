@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { strToU8, zipSync } from 'fflate';
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import {
   PRELOADED_TARGET_RAPHAEL,
   PRELOADED_TARGET_USER_AUDIT,
   TUCANA_DEVICE_PROFILE,
 } from '../data/realPresets';
 import {
+  buildDiagnosticReport,
   buildPartitionLineDiff,
   buildPatchPayload,
+  buildResetpropModuleZip,
   buildSurgicalPlan,
   buildTargetRadar,
   patchBuildPropContentExact,
@@ -18,6 +20,10 @@ import {
   extractDeviceTreeFromZipBytes,
   parseGithubRepoUrl,
 } from './deviceTreeEngine';
+import {
+  patchInitBinary,
+  scanInitBinary,
+} from './initPatcher';
 
 test('buildTargetRadar detects all 4 raphael partitions including system_dlkm, bluejay_beta spoof and sm8150', () => {
   const radar = buildTargetRadar(PRELOADED_TARGET_RAPHAEL);
@@ -153,4 +159,217 @@ test('deviceTreeEngine keeps GitHub URL parsing working', () => {
     'lineage_tucana.mk': 'PRODUCT_DEVICE := tucana\nPRODUCT_MODEL := Mi Note 10\n',
   });
   assert.equal(p.codename, 'tucana');
+});
+
+test('buildResetpropModuleZip creates boot-safe Magisk/KSU/APatch module covering all 9 namespaces and escaping quotes', () => {
+  const { fileName, bytes } = buildResetpropModuleZip(TUCANA_DEVICE_PROFILE);
+  assert.equal(fileName, 'MyPorter_Identity_tucana.zip');
+
+  const files = unzipSync(bytes);
+  assert.deepEqual(
+    Object.keys(files).sort(),
+    ['module.prop', 'post-fs-data.sh', 'service.sh']
+  );
+
+  const moduleProp = strFromU8(files['module.prop']);
+  const postFsData = strFromU8(files['post-fs-data.sh']);
+  const serviceSh = strFromU8(files['service.sh']);
+
+  assert.match(moduleProp, /^id=myporter_identity_tucana$/m);
+  assert.match(postFsData, /^#!\/system\/bin\/sh$/m);
+  assert.match(postFsData, /\$RESETPROP -n "\$1" "\$2"/);
+
+  const namespaces = [
+    '',
+    'bootimage.',
+    'odm.',
+    'odm_dlkm.',
+    'product.',
+    'system.',
+    'system_ext.',
+    'vendor.',
+    'vendor_dlkm.',
+  ];
+  for (const ns of namespaces) {
+    assert.ok(
+      postFsData.includes(`set_prop 'ro.product.${ns}device' 'tucana'`),
+      `Missing device prop for namespace "${ns}"`
+    );
+    assert.ok(
+      postFsData.includes(`set_prop 'ro.product.${ns}model' 'Mi Note 10'`),
+      `Missing model prop for namespace "${ns}"`
+    );
+    assert.ok(
+      postFsData.includes(`set_prop 'ro.product.${ns}marketname' 'Mi Note 10'`),
+      `Missing marketname prop for namespace "${ns}"`
+    );
+  }
+  assert.ok(postFsData.includes(`set_prop 'bluetooth.device.default_name' 'Mi Note 10'`));
+  assert.ok(postFsData.includes(`set_prop 'vendor.usb.product_string' 'Mi Note 10'`));
+  assert.ok(postFsData.includes(`set_prop 'ro.build.product' 'tucana'`));
+  assert.ok(postFsData.includes(`set_prop 'ro.lineage.device' 'tucana'`));
+  assert.ok(postFsData.includes(`set_prop 'ro.lunaris.device' 'tucana'`));
+
+  // Must NEVER touch SDK, Setup Wizard, PIF spoof, or fingerprint
+  assert.ok(!/ro\.build\.version\.sdk/i.test(postFsData));
+  assert.ok(!/setupwizard/i.test(postFsData));
+  assert.ok(!/persist\.sys\.pif\./i.test(postFsData));
+  assert.ok(!/build\.fingerprint/i.test(postFsData));
+
+  // service.sh waits for boot completion before updating global device_name
+  assert.match(serviceSh, /getprop sys\.boot_completed/);
+  assert.ok(serviceSh.includes(`settings put global device_name 'Mi Note 10'`));
+
+  // Single-quote injection safety
+  const nasty = buildResetpropModuleZip({
+    ...TUCANA_DEVICE_PROFILE,
+    model: `Mi'Note;rm -rf /`,
+  });
+  const nastyPost = strFromU8(unzipSync(nasty.bytes)['post-fs-data.sh']);
+  assert.ok(nastyPost.includes(`'Mi'\\''Note;rm -rf /'`));
+
+  // Diagnostic report documents libinit detection
+  const radar = buildTargetRadar(PRELOADED_TARGET_USER_AUDIT);
+  const hits = buildSurgicalPlan(PRELOADED_TARGET_USER_AUDIT, TUCANA_DEVICE_PROFILE, null);
+  const report = buildDiagnosticReport(PRELOADED_TARGET_USER_AUDIT, radar, TUCANA_DEVICE_PROFILE, hits);
+  assert.match(report, /OVERRIDE LIBINIT DÉTECTÉ DANS INIT/);
+  assert.match(report, /\/system\/bin\/init/);
+  assert.match(report, /sans Magisk/i);
+});
+
+test('scanInitBinary and patchInitBinary safely patch standalone ELF C strings with identical file size', () => {
+  const header = new Uint8Array(64);
+  header[0] = 0x7f;
+  header[1] = 0x45; // E
+  header[2] = 0x4c; // L
+  header[3] = 0x46; // F
+
+  const payloadText =
+    '\0raphael\0Mi 9T Pro\0V12.5.2.0.RFKMIXM\0Xiaomi/raphael/raphael:11/RKQ1:user/release-keys\0';
+  const body = new TextEncoder().encode(payloadText);
+  const fakeInit = new Uint8Array(header.byteLength + body.byteLength);
+  fakeInit.set(header, 0);
+  fakeInit.set(body, header.byteLength);
+
+  const scan = scanInitBinary(fakeInit, TUCANA_DEVICE_PROFILE, 'init');
+  assert.equal(scan.isElf, true);
+  assert.equal(scan.entries.length, 3);
+  assert.ok(scan.embeddedWarnings.some((w) => w.includes('raphael')));
+
+  const raphEntry = scan.entries.find((e) => e.oldValue === 'raphael')!;
+  const modelEntry = scan.entries.find((e) => e.oldValue === 'Mi 9T Pro')!;
+  const miuiEntry = scan.entries.find((e) => e.oldValue === 'V12.5.2.0.RFKMIXM')!;
+  assert.equal(raphEntry.newValue, 'tucana');
+  assert.equal(raphEntry.maxBytes, 7);
+  assert.equal(modelEntry.newValue, 'MiNote 10');
+  assert.equal(modelEntry.maxBytes, 9);
+  assert.equal(miuiEntry.newValue, 'V13.0.2.0.RFDMIXM');
+  assert.equal(miuiEntry.maxBytes, 17);
+
+  const patched = patchInitBinary(fakeInit, scan.entries);
+  assert.equal(patched.bytes.byteLength, fakeInit.byteLength);
+  assert.equal(patched.appliedEntries, 3);
+  assert.equal(patched.replacedOccurrences, 3);
+
+  const patchedBody = new TextDecoder('ascii').decode(patched.bytes.slice(64));
+  // Standalone strings replaced & NUL padded; embedded fingerprint untouched!
+  assert.ok(patchedBody.includes('\0tucana\0\0'));
+  assert.ok(patchedBody.includes('\0MiNote 10\0'));
+  assert.ok(patchedBody.includes('\0V13.0.2.0.RFDMIXM\0'));
+  assert.ok(patchedBody.includes('Xiaomi/raphael/raphael:11/RKQ1:user/release-keys'));
+
+  // Rejects overflow (> 9 bytes for "Mi 9T Pro")
+  assert.throws(() =>
+    patchInitBinary(fakeInit, [{ ...modelEntry, newValue: 'Mi Note 10' }])
+  );
+
+  // Rejects non-ELF binary
+  const bad = new Uint8Array(128);
+  assert.equal(scanInitBinary(bad, TUCANA_DEVICE_PROFILE).isElf, false);
+  assert.throws(() => patchInitBinary(bad, scan.entries));
+});
+
+test('ELF64 AArch64 scanner decodes ADRP+ADD refs and neutralizes only Model & Brand keys by default', () => {
+  // Build a minimal real ELF64 LE AArch64 image (2 PT_LOAD segments: RX .text at 0x1000, R .rodata at 0x2000)
+  const totalSize = 0x2200;
+  const img = new Uint8Array(totalSize);
+  const dv = new DataView(img.buffer);
+
+  // ELF64 header
+  img.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(18, 183, true); // EM_AARCH64
+  dv.setBigUint64(32, 64n, true); // e_phoff
+  dv.setUint16(54, 56, true); // e_phentsize
+  dv.setUint16(56, 2, true); // e_phnum
+
+  // PT_LOAD[0]: executable code at file 0x1000 -> vaddr 0x1000, size 0x100
+  dv.setUint32(64, 1, true); // PT_LOAD
+  dv.setUint32(68, 5, true); // PF_R | PF_X
+  dv.setBigUint64(72, 0x1000n, true);
+  dv.setBigUint64(80, 0x1000n, true);
+  dv.setBigUint64(96, 0x100n, true);
+
+  // PT_LOAD[1]: rodata at file 0x2000 -> vaddr 0x2000, size 0x200
+  const ph1 = 64 + 56;
+  dv.setUint32(ph1, 1, true);
+  dv.setUint32(ph1 + 4, 4, true); // PF_R
+  dv.setBigUint64(ph1 + 8, 0x2000n, true);
+  dv.setBigUint64(ph1 + 16, 0x2000n, true);
+  dv.setBigUint64(ph1 + 32, 0x200n, true);
+
+  // Place standalone C strings in .rodata
+  const rodataStr =
+    '\0ro.product.model\0ro.product.brand\0ro.product.device\0ro.product.cpu.abi\0bluetooth.device.default_name\0Mi 9T Pro\0';
+  const roBytes = new TextEncoder().encode(rodataStr);
+  img.set(roBytes, 0x2000);
+
+  const modelOff = 0x2001; // vaddr 0x2001
+  const brandOff = modelOff + 'ro.product.model'.length + 1; // vaddr 0x2012
+
+  // Encode genuine AArch64:
+  //   0x1000: ADRP X0, 0x2000 (pc page 0x1000 -> imm = +1 page)
+  //   0x1004: ADD  X0, X0, #(modelOff & 0xfff)
+  //   0x1008: ADD  X1, X0, #(brandOff & 0xfff)  (Wait: X0 already modified, so use fresh ADRP X1)
+  const encodeAdrp = (rd: number, immPages: number) => {
+    const imm21 = immPages & 0x1fffff;
+    const immlo = imm21 & 0x3;
+    const immhi = (imm21 >>> 2) & 0x7ffff;
+    return (0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1f)) >>> 0;
+  };
+  const encodeAddImm = (rd: number, rn: number, imm12: number) =>
+    (0x91000000 | ((imm12 & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)) >>> 0;
+
+  dv.setUint32(0x1000, encodeAdrp(0, 1), true);
+  dv.setUint32(0x1004, encodeAddImm(0, 0, modelOff & 0xfff), true);
+  dv.setUint32(0x1008, encodeAdrp(1, 1), true);
+  dv.setUint32(0x100c, encodeAddImm(1, 1, brandOff & 0xfff), true);
+
+  const scan = scanInitBinary(img, TUCANA_DEVICE_PROFILE, 'init');
+  assert.equal(scan.isElf, true);
+  assert.equal(scan.isArm64Elf, true);
+  assert.equal(scan.refAnalysis, 'arm64');
+
+  const modelKey = scan.keyEntries.find((k) => k.oldValue === 'ro.product.model');
+  const brandKey = scan.keyEntries.find((k) => k.oldValue === 'ro.product.brand');
+  const deviceKey = scan.keyEntries.find((k) => k.oldValue === 'ro.product.device');
+  const btKey = scan.keyEntries.find((k) => k.oldValue === 'bluetooth.device.default_name');
+  const cpuKey = scan.keyEntries.find((k) => k.oldValue === 'ro.product.cpu.abi');
+
+  assert.ok(modelKey && brandKey && deviceKey && btKey);
+  assert.equal(cpuKey, undefined, 'Protected key ro.product.cpu.abi must never be offered');
+  assert.equal(modelKey.refCount, 1);
+  assert.equal(brandKey.refCount, 1);
+  assert.equal(modelKey.enabled, true);
+  assert.equal(brandKey.enabled, true);
+  assert.equal(btKey.enabled, true);
+  assert.equal(deviceKey.enabled, false, 'Non model/brand key must stay unchecked by default');
+
+  const patched = patchInitBinary(img, scan.keyEntries);
+  assert.equal(patched.bytes.byteLength, img.byteLength);
+  const patchedRodata = new TextDecoder('ascii').decode(patched.bytes.slice(0x2000, 0x2100));
+  assert.ok(patchedRodata.includes('\0ro.xroduct.model\0'));
+  assert.ok(patchedRodata.includes('\0ro.xroduct.brand\0'));
+  assert.ok(patchedRodata.includes('\0bluetooth.device.default_namx\0'));
+  assert.ok(patchedRodata.includes('\0ro.product.device\0'), 'device key stays intact');
+  assert.ok(patchedRodata.includes('\0ro.product.cpu.abi\0'), 'cpu.abi stays intact');
 });

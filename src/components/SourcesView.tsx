@@ -134,8 +134,12 @@ export function SourcesView({
     radar.residualCodenames.length > 0 || radar.residualModels.length > 0;
   const hasSettingsOverlayHint =
     (profile.settingsOverlays?.length ?? 0) > 0 || radar.overlayApks.length > 0;
+  const hasLibinitOverride = Boolean(target.libinitInfo?.detected);
   const showAboutPhoneAudit =
-    hasResidualIdentity || radar.missingAuditPartitions.length > 0 || hasSettingsOverlayHint;
+    hasLibinitOverride ||
+    hasResidualIdentity ||
+    radar.missingAuditPartitions.length > 0 ||
+    hasSettingsOverlayHint;
 
   return (
     <div className="space-y-7">
@@ -691,11 +695,23 @@ export function SourcesView({
             <AlertTriangle className="h-5 w-5 text-[#D97706] shrink-0 mt-0.5" />
             <div className="space-y-2 text-[13px] text-[#78350F] leading-relaxed">
               <h2 className="text-[14.5px] font-semibold text-[#92400E]">
-                {radar.residualModels.length > 0
-                  ? `Pourquoi « ${radar.residualModels[0]} » (ou un autre nom) peut encore s’afficher dans À propos`
-                  : 'Pourquoi l’ancien nom du téléphone peut encore s’afficher dans À propos'}
+                {hasLibinitOverride
+                  ? `Cause confirmée : ${target.libinitInfo?.binaryPath ?? '/system/bin/init'} (libinit) écrase vos build.prop en RAM`
+                  : radar.residualModels.length > 0
+                    ? `Pourquoi « ${radar.residualModels[0]} » (ou un autre nom) peut encore s’afficher dans À propos`
+                    : 'Pourquoi l’ancien nom du téléphone peut encore s’afficher dans À propos'}
               </h2>
               <ul className="space-y-1.5">
+                {hasLibinitOverride && (
+                  <li>
+                    <strong>Override <span className="font-mono">libinit</span> détecté dans <span className="font-mono">{target.libinitInfo?.binaryPath ?? '/system/bin/init'}</span> :</strong>{' '}
+                    chaînes codées en dur{' '}
+                    <span className="font-mono text-[12px]">
+                      {target.libinitInfo?.foundStrings.join(', ') || 'identités matériel'}
+                    </span>
+                    . Même lorsque tous les <span className="font-mono">build.prop</span> disent <span className="font-mono">{profile.model}</span>, <span className="font-mono">init</span> les réécrit en mémoire à chaque démarrage. Pour corriger directement le système déballé sans Magisk ni remplacer le binaire, utilisez le <strong>patcher à taille strictement identique</strong> dans <strong>3. Diff &amp; Sortie</strong>.
+                  </li>
+                )}
                 {hasResidualIdentity && (
                   <li>
                     <strong>Identité résiduelle détectée dans vos build.prop :</strong>{' '}

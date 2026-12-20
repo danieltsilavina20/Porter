@@ -800,6 +800,497 @@ def _guess_key_role(packages: List[str], shared_uid: Optional[str]) -> str:
     return "releasekey"
 
 
+_LIBINIT_MARKER_BYTES = (
+    b"bluetooth.device.default_name",
+    b"vendor.usb.product_string",
+    b"ro.product.marketname",
+    b"Mi 9T Pro",
+    b"Mi 9T",
+    b"Redmi K20 Pro",
+    b"Redmi K20",
+    b"Mi Note 10",
+    b"Mi Note 10 Pro",
+)
+_LIBINIT_MIUI_RE = re.compile(rb"V\d+\.\d+\.\d+\.\d+\.[A-Z]{7}")
+_LIBINIT_MAX_READ_BYTES = 16 * 1024 * 1024
+
+
+_ELF_HEADER_MIN_GUARD = 64
+_INIT_SLOT_CODENAMES = (b"raphael", b"raphaelin", b"davinci", b"davinciin")
+_INIT_SLOT_MODELS = (b"Mi 9T Pro", b"Mi 9T", b"Redmi K20 Pro", b"Redmi K20")
+_PROTECTED_INIT_KEYS_RE = re.compile(
+    r"cpu|first_api_level|property_source_order|version\.sdk|vndk|setupwizard|persist\.sys\.pif|selinux|security_patch",
+    re.IGNORECASE,
+)
+_LIBINIT_NAMESPACES = (
+    "",
+    "system.",
+    "product.",
+    "system_ext.",
+    "system_dlkm.",
+    "vendor.",
+    "vendor_dlkm.",
+    "odm.",
+    "odm_dlkm.",
+    "bootimage.",
+)
+
+
+def _build_libinit_key_specs() -> List[Tuple[str, str, str]]:
+    specs: List[Tuple[str, str, str]] = []
+    seen = set()
+    def _add(old_k: str, new_k: str, cat: str) -> None:
+        if old_k in seen or _PROTECTED_INIT_KEYS_RE.search(old_k):
+            return
+        seen.add(old_k)
+        specs.append((old_k, new_k, cat))
+
+    for ns in _LIBINIT_NAMESPACES:
+        _add(f"ro.product.{ns}model", f"ro.xroduct.{ns}model", "model_brand")
+        _add(f"ro.product.{ns}marketname", f"ro.xroduct.{ns}marketname", "model_brand")
+        _add(f"ro.product.{ns}brand", f"ro.xroduct.{ns}brand", "model_brand")
+        _add(f"ro.product.{ns}manufacturer", f"ro.xroduct.{ns}manufacturer", "model_brand")
+    _add(".marketname", ".marketnamx", "model_brand")
+    _add(".model", ".modex", "model_brand")
+    _add(".brand", ".branx", "model_brand")
+    _add(".manufacturer", ".manufacturex", "model_brand")
+    _add("bluetooth.device.default_name", "bluetooth.device.default_namx", "model_brand")
+    _add("vendor.usb.product_string", "vendor.usb.product_strinx", "model_brand")
+    for ns in _LIBINIT_NAMESPACES:
+        _add(f"ro.product.{ns}device", f"ro.xroduct.{ns}device", "other_identity")
+        _add(f"ro.product.{ns}name", f"ro.xroduct.{ns}name", "other_identity")
+    _add("ro.build.product", "ro.xuild.product", "other_identity")
+    _add("ro.build.flavor", "ro.xuild.flavor", "other_identity")
+    _add("ro.build.description", "ro.xuild.description", "other_identity")
+    _add("ro.lineage.device", "ro.xineage.device", "other_identity")
+    _add("ro.lunaris.device", "ro.xunaris.device", "other_identity")
+    return specs
+
+
+_LIBINIT_KEY_SPECS = _build_libinit_key_specs()
+
+
+def _parse_elf64_loads(blob: bytes) -> Tuple[bool, List[Tuple[int, int, int, int]]]:
+    import struct
+    if len(blob) < 64 or blob[:4] != b"\x7fELF" or blob[4] != 2 or blob[5] != 1:
+        return False, []
+    e_machine = struct.unpack_from("<H", blob, 18)[0]
+    e_phoff = struct.unpack_from("<Q", blob, 32)[0]
+    e_phentsize = struct.unpack_from("<H", blob, 54)[0]
+    e_phnum = struct.unpack_from("<H", blob, 56)[0]
+    loads: List[Tuple[int, int, int, int]] = []
+    if e_phentsize >= 56 and e_phoff > 0 and e_phnum > 0:
+        for i in range(e_phnum):
+            base = e_phoff + i * e_phentsize
+            if base + 56 > len(blob):
+                break
+            p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from("<IIQQQQ", blob, base)
+            if p_type == 1 and p_filesz > 0 and p_offset + p_filesz <= len(blob):
+                loads.append((p_offset, p_vaddr, p_filesz, p_flags))
+    return (e_machine == 183 and len(loads) > 0), loads
+
+
+def _count_arm64_refs(blob: bytes, loads: List[Tuple[int, int, int, int]], vaddrs: List[int]) -> Dict[int, int]:
+    import struct
+    counts: Dict[int, int] = {va: 0 for va in vaddrs}
+    if not vaddrs:
+        return counts
+    target_set = set(vaddrs)
+    target_pages = {(va >> 12) << 12 for va in vaddrs}
+    for p_offset, p_vaddr, p_filesz, p_flags in loads:
+        if p_flags & 1:  # PF_X
+            reg_page: List[Optional[int]] = [None] * 32
+            end = p_offset + p_filesz - 4
+            for off in range(p_offset, end + 1, 4):
+                insn = struct.unpack_from("<I", blob, off)[0]
+                pc = p_vaddr + (off - p_offset)
+                if (insn & 0x9F000000) == 0x90000000:  # ADRP
+                    rd = insn & 0x1F
+                    immlo = (insn >> 29) & 0x3
+                    immhi = (insn >> 5) & 0x7FFFF
+                    imm = (immhi << 2) | immlo
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    page = ((pc >> 12) << 12) + (imm << 12)
+                    reg_page[rd] = page if page in target_pages else None
+                elif (insn & 0xFFC00000) == 0x91000000:  # ADD 64-bit imm
+                    rn = (insn >> 5) & 0x1F
+                    rd = insn & 0x1F
+                    bp = reg_page[rn]
+                    if bp is not None:
+                        va = bp + ((insn >> 10) & 0xFFF)
+                        if va in target_set:
+                            counts[va] = counts.get(va, 0) + 1
+                    if rd != rn:
+                        reg_page[rd] = None
+                elif (insn & 0x9F000000) == 0x10000000:  # ADR
+                    rd = insn & 0x1F
+                    immlo = (insn >> 29) & 0x3
+                    immhi = (insn >> 5) & 0x7FFFF
+                    imm = (immhi << 2) | immlo
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    va = pc + imm
+                    if va in target_set:
+                        counts[va] = counts.get(va, 0) + 1
+                    reg_page[rd] = None
+        elif p_flags & 4:  # PF_R
+            start = (p_offset + 7) & ~7
+            end = p_offset + p_filesz - 8
+            for off in range(start, end + 1, 8):
+                ptr = struct.unpack_from("<Q", blob, off)[0]
+                if ptr in target_set:
+                    counts[ptr] = counts.get(ptr, 0) + 1
+    return counts
+
+
+def _file_off_to_vaddr(loads: List[Tuple[int, int, int, int]], file_off: int) -> Optional[int]:
+    for p_offset, p_vaddr, p_filesz, _flags in loads:
+        if p_offset <= file_off < p_offset + p_filesz:
+            return p_vaddr + (file_off - p_offset)
+    return None
+
+
+def _find_standalone_c_strings(blob: bytes, needle: bytes) -> List[int]:
+    offsets: List[int] = []
+    if not needle:
+        return offsets
+    start = _ELF_HEADER_MIN_GUARD
+    while True:
+        idx = blob.find(needle, start)
+        if idx == -1:
+            break
+        prev_zero = idx > 0 and blob[idx - 1] == 0
+        next_zero = (idx + len(needle)) < len(blob) and blob[idx + len(needle)] == 0
+        if prev_zero and next_zero:
+            offsets.append(idx)
+        start = idx + len(needle)
+    return offsets
+
+
+def _discover_init_binaries(project_dir: Path) -> List[str]:
+    """
+    Find Android init binaries at standard paths first, then recursively across
+    unpacked project folders (symlink-safe, skipping backup/OUT/git folders).
+    """
+    skip_dirs = {
+        ".myporter-backups",
+        ".git",
+        "__pycache__",
+        "node_modules",
+        "lost+found",
+    }
+    found: List[str] = []
+    seen = set()
+
+    def _add(rel: str) -> None:
+        if rel in seen:
+            return
+        p = project_dir / rel
+        try:
+            if p.is_symlink() or not p.is_file():
+                return
+            resolved = ensure_confined_path(project_dir, p)
+            if resolved.is_file():
+                seen.add(rel)
+                found.append(rel)
+        except (OSError, ValueError):
+            return
+
+    for std in (
+        "system/system/bin/init",
+        "system/bin/init",
+        "vendor/bin/init",
+        "system_ext/bin/init",
+        "product/bin/init",
+    ):
+        _add(std)
+
+    for dirpath, dirnames, filenames in os.walk(project_dir, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(project_dir)
+        is_root = str(rel_dir) == "."
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in skip_dirs
+            and not (is_root and (d == "config" or d.startswith("OUT_") or d.endswith("_OUT")))
+            and not (Path(dirpath) / d).is_symlink()
+        )
+        if "init" not in filenames:
+            continue
+        if rel_dir.name != "bin":
+            continue
+        _add(str(rel_dir / "init"))
+
+    # Prioritize system/init paths first
+    found.sort(key=lambda r: (0 if "system" in r else 1, r.count("/"), r))
+    return found
+
+
+def _detect_libinit_in_init(project_dir: Path) -> Dict:
+    """
+    Scan unpacked Android init binaries (read-only, symlink-safe, size-capped)
+    for hardcoded libinit identity overrides that overwrite build.prop in RAM at boot.
+    Reports both value slots and safe libinit property-key neutralization slots
+    with ELF64 AArch64 reference counts.
+    """
+    candidates = _discover_init_binaries(project_dir)
+    for rel in candidates:
+        candidate = project_dir / rel
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            resolved = ensure_confined_path(project_dir, candidate)
+            if not resolved.is_file():
+                continue
+            with resolved.open("rb") as fh:
+                blob = fh.read(_LIBINIT_MAX_READ_BYTES)
+        except (OSError, ValueError):
+            continue
+
+        found: List[str] = []
+        for marker in _LIBINIT_MARKER_BYTES:
+            if marker in blob:
+                text = marker.decode("ascii", errors="ignore")
+                if text == "Mi 9T" and "Mi 9T Pro" in found:
+                    if not re.search(rb"Mi 9T(?! Pro)", blob):
+                        continue
+                if text == "Redmi K20" and "Redmi K20 Pro" in found:
+                    if not re.search(rb"Redmi K20(?! Pro)", blob):
+                        continue
+                if text == "Mi Note 10" and "Mi Note 10 Pro" in found:
+                    if not re.search(rb"Mi Note 10(?! Pro)", blob):
+                        continue
+                found.append(text)
+
+        for match in _LIBINIT_MIUI_RE.findall(blob):
+            miui_str = match.decode("ascii", errors="ignore")
+            if miui_str and miui_str not in found:
+                found.append(miui_str)
+            if len(found) >= 12:
+                break
+
+        slots: List[Dict] = []
+        is_elf = len(blob) >= _ELF_HEADER_MIN_GUARD and blob[:4] == b"\x7fELF"
+        is_arm64, loads = _parse_elf64_loads(blob) if is_elf else (False, [])
+        all_vaddrs: List[int] = []
+        raw_slots: List[Tuple[Dict, List[int]]] = []
+
+        if is_elf:
+            seen_slots = set()
+            for old_k, new_k, cat in _LIBINIT_KEY_SPECS:
+                raw_b = old_k.encode("ascii")
+                offs = _find_standalone_c_strings(blob, raw_b)
+                if not offs:
+                    continue
+                vaddrs = [v for o in offs if (v := _file_off_to_vaddr(loads, o)) is not None] if is_arm64 else []
+                all_vaddrs.extend(vaddrs)
+                raw_slots.append((
+                    {
+                        "id": f"key:{old_k}",
+                        "oldValue": old_k,
+                        "newValue": new_k,
+                        "maxBytes": len(raw_b),
+                        "offsets": offs,
+                        "occurrences": len(offs),
+                        "enabled": False,
+                        "category": cat,
+                    },
+                    vaddrs,
+                ))
+
+            for raw_cand in (*_INIT_SLOT_CODENAMES, *_INIT_SLOT_MODELS):
+                offs = _find_standalone_c_strings(blob, raw_cand)
+                if offs:
+                    txt = raw_cand.decode("ascii", errors="ignore")
+                    seen_slots.add(txt)
+                    vaddrs = [v for o in offs if (v := _file_off_to_vaddr(loads, o)) is not None] if is_arm64 else []
+                    all_vaddrs.extend(vaddrs)
+                    raw_slots.append((
+                        {
+                            "id": f"str:{txt}",
+                            "oldValue": txt,
+                            "newValue": "",
+                            "maxBytes": len(raw_cand),
+                            "offsets": offs,
+                            "occurrences": len(offs),
+                            "enabled": False,
+                            "category": "value_replace",
+                        },
+                        vaddrs,
+                    ))
+            for match in _LIBINIT_MIUI_RE.finditer(blob):
+                raw_val = match.group(0)
+                start_i = match.start()
+                end_i = match.end()
+                if start_i < _ELF_HEADER_MIN_GUARD or end_i >= len(blob):
+                    continue
+                if blob[start_i - 1] == 0 and blob[end_i] == 0:
+                    txt = raw_val.decode("ascii", errors="ignore")
+                    if txt not in seen_slots:
+                        seen_slots.add(txt)
+                        offs = _find_standalone_c_strings(blob, raw_val)
+                        vaddrs = [v for o in offs if (v := _file_off_to_vaddr(loads, o)) is not None] if is_arm64 else []
+                        all_vaddrs.extend(vaddrs)
+                        raw_slots.append((
+                            {
+                                "id": f"str:{txt}",
+                                "oldValue": txt,
+                                "newValue": "",
+                                "maxBytes": len(raw_val),
+                                "offsets": offs,
+                                "occurrences": len(offs),
+                                "enabled": False,
+                                "category": "value_replace",
+                            },
+                            vaddrs,
+                        ))
+
+        ref_map = _count_arm64_refs(blob, loads, all_vaddrs) if is_arm64 and all_vaddrs else {}
+        for item, vaddrs in raw_slots:
+            if is_arm64:
+                rc = sum(ref_map.get(v, 0) for v in vaddrs)
+                item["refCount"] = rc
+                item["refRisk"] = "safe" if rc <= 2 else ("caution" if rc <= 4 else "high")
+            else:
+                item["refRisk"] = "caution" if item["oldValue"].startswith(".") else "safe"
+            slots.append(item)
+
+        has_model_or_miui = any(
+            s in found
+            for s in ("Mi 9T Pro", "Mi 9T", "Redmi K20 Pro", "Redmi K20", "Mi Note 10", "Mi Note 10 Pro")
+        ) or any(_LIBINIT_MIUI_RE.fullmatch(s.encode("ascii", errors="ignore")) for s in found)
+        override_keys = {
+            "bluetooth.device.default_name",
+            "vendor.usb.product_string",
+            "ro.product.marketname",
+        }
+        has_override_keys = any(k in override_keys for k in found)
+
+        if has_model_or_miui or has_override_keys or any(s["category"] == "value_replace" for s in slots):
+            return {
+                "detected": True,
+                "binaryPath": "/" + rel.replace("system/system/", "system/"),
+                "relativePath": rel,
+                "fileSize": len(blob),
+                "foundStrings": found,
+                "hasOverrides": True,
+                "slots": slots,
+            }
+
+    return {
+        "detected": False,
+        "binaryPath": None,
+        "relativePath": None,
+        "fileSize": 0,
+        "foundStrings": [],
+        "hasOverrides": False,
+        "slots": [],
+    }
+
+
+def patch_init_binary(
+    project_dir: Path,
+    replacements: List[Dict],
+    output_mode: str = "out",
+    out_dir: Optional[Path] = None,
+    relative_path: str = "",
+    skip_backup: bool = False,
+) -> Dict:
+    """
+    Safely patch standalone NUL-terminated C strings inside an unpacked /system/bin/init
+    ELF binary without altering file size, ELF headers, section layout, or permissions.
+    """
+    if not project_dir.is_dir():
+        raise FileNotFoundError(f"Dossier introuvable : {project_dir}")
+
+    candidates = [relative_path] if relative_path else _discover_init_binaries(project_dir)
+    chosen_rel = ""
+    src_file: Optional[Path] = None
+    for rel in candidates:
+        if not rel:
+            continue
+        p = project_dir / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        resolved = ensure_confined_path(project_dir, p)
+        if resolved.is_file():
+            chosen_rel = rel
+            src_file = resolved
+            break
+    if src_file is None:
+        raise FileNotFoundError("Binaire init introuvable dans le projet déballé.")
+
+    orig_bytes = src_file.read_bytes()
+    if len(orig_bytes) < _ELF_HEADER_MIN_GUARD or orig_bytes[:4] != b"\x7fELF":
+        raise ValueError("Le fichier init n'est pas un binaire ELF Android valide.")
+
+    buf = bytearray(orig_bytes)
+    applied_entries = 0
+    replaced_occurrences = 0
+
+    for item in replacements:
+        old_val = str(item.get("oldValue") or "")
+        new_val = str(item.get("newValue") or "")
+        if not old_val or not new_val or old_val == new_val:
+            continue
+        if old_val.startswith("ro.") and _PROTECTED_INIT_KEYS_RE.search(old_val):
+            raise ValueError(f"Clé système critique interdite : « {old_val} ».")
+        if "\x00" in new_val or "\n" in new_val or "\r" in new_val:
+            raise ValueError(f"Valeur invalide pour « {old_val} ».")
+        old_b = old_val.encode("utf-8")
+        new_b = new_val.encode("utf-8")
+        if len(new_b) > len(old_b):
+            raise ValueError(
+                f"« {new_val} » ({len(new_b)} octets) dépasse la taille maximale de « {old_val} » ({len(old_b)} octets)."
+            )
+        offsets = _find_standalone_c_strings(bytes(buf), old_b)
+        if not offsets:
+            continue
+        padded = new_b + (b"\x00" * (len(old_b) - len(new_b)))
+        for off in offsets:
+            buf[off : off + len(old_b)] = padded
+            replaced_occurrences += 1
+        applied_entries += 1
+
+    if len(buf) != len(orig_bytes):
+        raise RuntimeError("Invariant de taille ELF violé — écriture annulée.")
+
+    if output_mode == "out":
+        dest_root = (out_dir if out_dir else project_dir.parent / f"{project_dir.name}_OUT").resolve()
+        dest_root.mkdir(parents=True, exist_ok=True)
+        dst_file = ensure_confined_path(dest_root, dest_root / chosen_rel)
+        backup_dir_str = None
+    else:
+        dest_root = project_dir
+        dst_file = src_file
+        if skip_backup or applied_entries == 0:
+            backup_dir_str = None
+        else:
+            backup_dir = atomic_backup(project_dir, [chosen_rel], "init_patch")
+            backup_dir_str = str(backup_dir)
+
+    if applied_entries > 0:
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if dst_file.exists():
+            _break_hardlink_for_write(dst_file)
+        dst_file.write_bytes(bytes(buf))
+        try:
+            shutil.copymode(src_file, dst_file)
+        except OSError:
+            pass
+
+    return {
+        "relativePath": chosen_rel,
+        "outputMode": output_mode,
+        "outputFile": str(dst_file),
+        "backupDir": backup_dir_str,
+        "fileSize": len(buf),
+        "appliedEntries": applied_entries,
+        "replacedOccurrences": replaced_occurrences,
+    }
+
+
 def mio_sync(project_dir: Path) -> Dict:
     """
     Deeply inspect an unpacked MIO Kitchen project directory and load ALL real
@@ -1006,6 +1497,8 @@ def mio_sync(project_dir: Path) -> Dict:
         except OSError:
             pass
 
+    libinit_info = _detect_libinit_in_init(project_dir)
+
     return {
         "projectPath": str(project_dir),
         "projectName": project_dir.name,
@@ -1015,6 +1508,7 @@ def mio_sync(project_dir: Path) -> Dict:
         "partitionStats": partition_stats,
         "vbmetaImages": vbmeta,
         "overlayApks": overlay_apks,
+        "libinitInfo": libinit_info,
         "rawBuildProps": raw_build_props,
         "buildPropPaths": build_prop_paths,
         "rawFsConfigs": raw_fs_configs,
@@ -2050,6 +2544,24 @@ def apply_build_prop(
                 rel_backups.append(rel)
             pending_writes.append((dst_file, files_fallback[part]))
 
+    init_patches = payload.get("initPatches")
+    init_rel_to_backup = ""
+    if isinstance(init_patches, dict) and init_patches.get("replacements"):
+        req_rel = str(init_patches.get("relativePath") or "")
+        for cand in ([req_rel] if req_rel else _discover_init_binaries(project_dir)):
+            if not cand:
+                continue
+            p = project_dir / cand
+            if not p.is_symlink() and p.is_file():
+                try:
+                    ensure_confined_path(project_dir, p)
+                    init_rel_to_backup = cand
+                    break
+                except ValueError:
+                    continue
+        if output_mode == "target" and init_rel_to_backup and init_rel_to_backup not in rel_backups:
+            rel_backups.append(init_rel_to_backup)
+
     if output_mode == "target" and rel_backups:
         backup_dir = atomic_backup(project_dir, rel_backups, label)
         backup_path_str = str(backup_dir)
@@ -2061,6 +2573,19 @@ def apply_build_prop(
         dst_file.write_text(content, encoding="utf-8")
         written.append(str(dst_file))
 
+    init_result = None
+    if isinstance(init_patches, dict) and init_patches.get("replacements"):
+        init_result = patch_init_binary(
+            project_dir=project_dir,
+            replacements=list(init_patches.get("replacements") or []),
+            output_mode=output_mode,
+            out_dir=dest_root if output_mode == "out" else None,
+            relative_path=init_rel_to_backup or str(init_patches.get("relativePath") or ""),
+            skip_backup=bool(output_mode == "target" and backup_path_str and init_rel_to_backup),
+        )
+        if init_result["appliedEntries"] > 0:
+            written.append(init_result["outputFile"])
+
     if report_text:
         rep = dest_root / "RAPPORT_BUILD_PROP.txt"
         rep.write_text(report_text, encoding="utf-8")
@@ -2069,10 +2594,11 @@ def apply_build_prop(
     return {
         "outputMode": output_mode,
         "outputDir": output_root_str,
-        "backupDir": backup_path_str,
+        "backupDir": backup_path_str or (init_result["backupDir"] if init_result else None),
         "writtenFiles": written,
         "writtenCount": len(written),
         "changedKeys": total_changes,
+        "initPatch": init_result,
     }
 
 
@@ -2164,6 +2690,8 @@ def restore_build_prop_backup(project_dir: Path, backup_dir: Path) -> Dict:
         if not src.is_file():
             continue
         rel = src.relative_to(resolved_backup)
+        if rel == Path("manifest.json"):
+            continue
         dst = ensure_confined_path(project_dir, project_dir / rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -2200,6 +2728,12 @@ def main() -> int:
     p_rbp = sub.add_parser("restore-build-prop")
     p_rbp.add_argument("--project", required=True)
     p_rbp.add_argument("--backup-dir", required=True)
+
+    p_pi = sub.add_parser("patch-init")
+    p_pi.add_argument("--project", required=True)
+    p_pi.add_argument("--payload", required=True)
+    p_pi.add_argument("--mode", choices=["out", "target"], default="out")
+    p_pi.add_argument("--out-dir", default="")
 
     p_fdt = sub.add_parser("fetch-device-tree")
     p_fdt.add_argument("--url", required=True)
@@ -2246,6 +2780,16 @@ def main() -> int:
         out = apply_build_prop(Path(args.project), Path(args.payload), output_mode=args.mode, out_dir=od)
     elif args.command == "restore-build-prop":
         out = restore_build_prop_backup(Path(args.project), Path(args.backup_dir))
+    elif args.command == "patch-init":
+        p_data = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+        od = Path(args.out_dir) if args.out_dir else None
+        out = patch_init_binary(
+            Path(args.project),
+            list(p_data.get("replacements") or []),
+            output_mode=args.mode,
+            out_dir=od,
+            relative_path=str(p_data.get("relativePath") or ""),
+        )
     elif args.command == "fetch-device-tree":
         out = fetch_github_device_tree(args.url)
     elif args.command == "apply-hal-patches":

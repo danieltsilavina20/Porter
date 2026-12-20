@@ -68,6 +68,7 @@ ALLOWED_HELPER_ACTIONS = frozenset({
     "diag-art",
     "apply-build-prop",
     "restore-build-prop",
+    "patch-init",
     "apply-hal-patches",
     "atomic-sign",
     "patch-vbmeta",

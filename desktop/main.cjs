@@ -8,6 +8,7 @@ const ALLOWED_HELPER_ACTIONS = new Set([
   'patch-vbmeta',
   'art-regenerator',
   'apply-build-prop',
+  'patch-init',
   'patch-mac',
 ]);
 

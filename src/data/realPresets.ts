@@ -442,6 +442,12 @@ export const PRELOADED_TARGET_RAPHAEL: TargetProjectData = {
     system_ext: 'system_ext/etc/build.prop',
     system_dlkm: 'system_dlkm/etc/build.prop',
   },
+  libinitInfo: {
+    detected: true,
+    binaryPath: '/system/bin/init',
+    foundStrings: ['Mi 9T Pro', 'V12.5.2.0.RFKMIXM'],
+    hasOverrides: true,
+  },
   importedAt: new Date().toISOString(),
 };
 
@@ -481,6 +487,12 @@ export const PRELOADED_TARGET_USER_AUDIT: TargetProjectData = {
     product: 'product/etc/build.prop',
     system_ext: 'system_ext/etc/build.prop',
     system_dlkm: 'system_dlkm/etc/build.prop',
+  },
+  libinitInfo: {
+    detected: true,
+    binaryPath: '/system/bin/init',
+    foundStrings: ['Mi 9T Pro', 'V12.5.2.0.RFKMIXM'],
+    hasOverrides: true,
   },
   importedAt: new Date().toISOString(),
 };

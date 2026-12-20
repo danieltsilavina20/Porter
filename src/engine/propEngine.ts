@@ -1,3 +1,4 @@
+import { strToU8, zipSync } from 'fflate';
 import {
   BaseRomData,
   DeviceProfile,
@@ -816,6 +817,25 @@ export function buildDiagnosticReport(
     lines.push('');
   }
 
+  if (target.libinitInfo?.detected) {
+    lines.push('--- OVERRIDE LIBINIT DÉTECTÉ DANS INIT ---');
+    lines.push(
+      `Binaire       : ${target.libinitInfo.binaryPath ?? '/system/bin/init'}`
+    );
+    if (target.libinitInfo.foundStrings.length > 0) {
+      lines.push(
+        `Chaînes       : ${target.libinitInfo.foundStrings.join(', ')}`
+      );
+    }
+    lines.push(
+      `Cause         : /system/bin/init réécrit ro.product.*, bluetooth.device.default_name et vendor.usb.product_string en RAM à chaque boot.`
+    );
+    lines.push(
+      `Correctif sûr : Patch direct à taille identique des chaînes C autonomes de /system/bin/init (dans le système déballé, sans Magisk). Alternative optionnelle : MyPorter_Identity_${profile.codename}.zip.`
+    );
+    lines.push('');
+  }
+
   lines.push(
     `Clés protégées (verrouillées, anti-crash Setup Wizard) : ${hits.filter((h) => h.locked).length}`,
     `Modifications actives : ${changedKeysList.length}`,
@@ -830,4 +850,149 @@ export function buildDiagnosticReport(
   }
   lines.push('');
   return lines.join('\n');
+}
+
+const RESETPROP_NAMESPACES = [
+  '',
+  'bootimage.',
+  'odm.',
+  'odm_dlkm.',
+  'product.',
+  'system.',
+  'system_ext.',
+  'vendor.',
+  'vendor_dlkm.',
+] as const;
+
+function sanitizeShellValue(raw: string): string {
+  return raw.replace(/[\r\n\0]/g, '').trim();
+}
+
+function shellSingleQuote(raw: string): string {
+  const clean = sanitizeShellValue(raw);
+  return `'${clean.replace(/'/g, `'\\''`)}'`;
+}
+
+function sanitizeModuleIdSegment(raw: string): string {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+  return cleaned || 'device';
+}
+
+export interface ResetpropModuleScripts {
+  moduleId: string;
+  fileName: string;
+  moduleProp: string;
+  postFsData: string;
+  serviceSh: string;
+}
+
+/**
+ * Generates a boot-safe Magisk / KernelSU / APatch module that runs AFTER /system/bin/init
+ * (libinit) to override hardcoded identity props in RAM via `resetprop -n` without ever
+ * touching /system/bin/init, SDK/API levels, Setup Wizard, persist.sys.pif.*, or fingerprint.
+ */
+export function buildResetpropScripts(profile: DeviceProfile): ResetpropModuleScripts {
+  const codename = sanitizeShellValue(profile.codename || 'tucana');
+  const model = sanitizeShellValue(profile.model || codename);
+  const marketName = sanitizeShellValue(profile.marketName || model);
+  const brand = sanitizeShellValue(profile.brand || 'Xiaomi');
+  const manufacturer = sanitizeShellValue(profile.manufacturer || brand);
+  const flavor = sanitizeShellValue(profile.flavor || `${codename}-user`);
+  const safeId = sanitizeModuleIdSegment(codename);
+  const moduleId = `myporter_identity_${safeId}`;
+  const fileName = `MyPorter_Identity_${codename.replace(/[^a-zA-Z0-9._-]/g, '_') || 'device'}.zip`;
+
+  const moduleProp = [
+    `id=${moduleId}`,
+    `name=MyPorter Identity (${model})`,
+    'version=v1.0',
+    'versionCode=1',
+    'author=MyPorter',
+    `description=Corrige en RAM les propriétés d'identité écrasées par libinit (${model} / ${codename}) via resetprop -n sans modifier /system/bin/init ni Play Integrity.`,
+    '',
+  ].join('\n');
+
+  const propLines: string[] = [];
+  for (const ns of RESETPROP_NAMESPACES) {
+    propLines.push(`set_prop 'ro.product.${ns}device' ${shellSingleQuote(codename)}`);
+    propLines.push(`set_prop 'ro.product.${ns}model' ${shellSingleQuote(model)}`);
+    propLines.push(`set_prop 'ro.product.${ns}marketname' ${shellSingleQuote(marketName)}`);
+    propLines.push(`set_prop 'ro.product.${ns}name' ${shellSingleQuote(codename)}`);
+    propLines.push(`set_prop 'ro.product.${ns}brand' ${shellSingleQuote(brand)}`);
+    propLines.push(`set_prop 'ro.product.${ns}manufacturer' ${shellSingleQuote(manufacturer)}`);
+  }
+
+  propLines.push(`set_prop 'ro.build.product' ${shellSingleQuote(codename)}`);
+  propLines.push(`set_prop 'ro.build.flavor' ${shellSingleQuote(flavor)}`);
+  propLines.push(`set_prop 'ro.lineage.device' ${shellSingleQuote(codename)}`);
+  propLines.push(`set_prop 'ro.lunaris.device' ${shellSingleQuote(codename)}`);
+  propLines.push(`set_prop 'bluetooth.device.default_name' ${shellSingleQuote(model)}`);
+  propLines.push(`set_prop 'vendor.usb.product_string' ${shellSingleQuote(model)}`);
+
+  const postFsData = [
+    '#!/system/bin/sh',
+    '# MyPorter Identity Override (boot-safe, non-destructive)',
+    '# Runs after /system/bin/init (libinit) without touching init, SDK/API, Setup Wizard, PIF, or fingerprint.',
+    '',
+    'RESETPROP="$(command -v resetprop 2>/dev/null)"',
+    'if [ -z "$RESETPROP" ] && [ -x /data/adb/magisk/magisk ]; then',
+    '  RESETPROP="/data/adb/magisk/magisk resetprop"',
+    'elif [ -z "$RESETPROP" ] && [ -x /data/adb/ksu/bin/resetprop ]; then',
+    '  RESETPROP="/data/adb/ksu/bin/resetprop"',
+    'elif [ -z "$RESETPROP" ] && [ -x /data/adb/ap/bin/resetprop ]; then',
+    '  RESETPROP="/data/adb/ap/bin/resetprop"',
+    'fi',
+    '',
+    '[ -z "$RESETPROP" ] && exit 0',
+    '',
+    'set_prop() {',
+    '  $RESETPROP -n "$1" "$2" >/dev/null 2>&1 || true',
+    '}',
+    '',
+    ...propLines,
+    '',
+    'exit 0',
+    '',
+  ].join('\n');
+
+  const serviceSh = [
+    '#!/system/bin/sh',
+    '# Wait for Android boot completion before updating Settings global device_name.',
+    'until [ "$(getprop sys.boot_completed)" = "1" ]; do',
+    '  sleep 2',
+    'done',
+    'sleep 2',
+    '',
+    `settings put global device_name ${shellSingleQuote(model)} >/dev/null 2>&1 || true`,
+    '',
+    'exit 0',
+    '',
+  ].join('\n');
+
+  return {
+    moduleId,
+    fileName,
+    moduleProp,
+    postFsData,
+    serviceSh,
+  };
+}
+
+export function buildResetpropModuleZip(profile: DeviceProfile): {
+  fileName: string;
+  bytes: Uint8Array;
+} {
+  const scripts = buildResetpropScripts(profile);
+  const bytes = zipSync(
+    {
+      'module.prop': strToU8(scripts.moduleProp),
+      'post-fs-data.sh': [strToU8(scripts.postFsData), { os: 3, attrs: (0o100755 << 16) >>> 0 }],
+      'service.sh': [strToU8(scripts.serviceSh), { os: 3, attrs: (0o100755 << 16) >>> 0 }],
+    },
+    { level: 6 }
+  );
+  return {
+    fileName: scripts.fileName,
+    bytes,
+  };
 }

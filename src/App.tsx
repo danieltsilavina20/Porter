@@ -9,6 +9,10 @@ import {
 import {
   BaseRomData,
   DeviceProfile,
+  InitPatchEntry,
+  InitPatchMode,
+  InitScanResult,
+  LibinitInfo,
   OutputMode,
   PartitionName,
   PropTargetHit,
@@ -27,16 +31,23 @@ import {
   TARGET_PARTITIONS,
   buildDiagnosticReport,
   buildPatchPayload,
+  buildResetpropModuleZip,
   buildSurgicalPlan,
   buildTargetRadar,
   patchBuildPropContentExact,
 } from './engine/propEngine';
 import {
+  byteLengthUtf8,
+  hydrateInitSlotSuggestions,
+  patchInitBinary,
+  scanInitBinary,
+} from './engine/initPatcher';
+import {
   extractDeviceTreeFromFiles,
   extractDeviceTreeFromZipFile,
   fetchGithubDeviceTree,
 } from './engine/deviceTreeEngine';
-import { downloadTextFile } from './utils/download';
+import { downloadBinaryFile, downloadTextFile } from './utils/download';
 import { SourcesView } from './components/SourcesView';
 import { SurgicalPlanView } from './components/SurgicalPlanView';
 import { DiffOutputView } from './components/DiffOutputView';
@@ -125,6 +136,13 @@ export function App() {
   const [lastSuccess, setLastSuccess] = useState<TrialRecord | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
+  const [initMode, setInitMode] = useState<InitPatchMode>('neutralize');
+  const [initBytes, setInitBytes] = useState<Uint8Array | null>(null);
+  const [initScan, setInitScan] = useState<InitScanResult | null>(null);
+  const [initKeyEntries, setInitKeyEntries] = useState<InitPatchEntry[]>([]);
+  const [initValueEntries, setInitValueEntries] = useState<InitPatchEntry[]>([]);
+  const [initError, setInitError] = useState<string | null>(null);
+
   const radar = useMemo(() => buildTargetRadar(target), [target]);
 
   // Persist user's saved base profile & trials locally
@@ -145,6 +163,22 @@ export function App() {
       })
     );
   }, [target, profile, baseRom, includeDescription, includeRomDeviceKeys]);
+
+  // Keep auto-detected desktop init suggestions synced with the active Device Profile
+  useEffect(() => {
+    if (initBytes) return;
+    if (target.libinitInfo?.slots && target.libinitInfo.slots.length > 0) {
+      const hydrated = hydrateInitSlotSuggestions(target.libinitInfo.slots, profile);
+      const keys = hydrated.filter((e) => e.category !== 'value_replace');
+      const vals = hydrated.filter((e) => e.category === 'value_replace');
+      setInitKeyEntries(keys);
+      setInitValueEntries(vals);
+      setInitMode(keys.length > 0 ? 'neutralize' : 'replace');
+    } else if (target.sourceType === 'mio-kitchen') {
+      setInitKeyEntries([]);
+      setInitValueEntries([]);
+    }
+  }, [target.libinitInfo, target.sourceType, profile, initBytes]);
 
   const activeModificationsCount = useMemo(
     () => buildPatchPayload(hits).changedKeysList.length,
@@ -173,6 +207,7 @@ export function App() {
         rawBuildProps?: Partial<Record<TargetPartitionName, string>>;
         buildPropPaths?: Partial<Record<TargetPartitionName, string | string[]>>;
         overlayApks?: string[];
+        libinitInfo?: LibinitInfo;
       };
       setTarget({
         id: `mio-${Date.now()}`,
@@ -182,8 +217,23 @@ export function App() {
         rawBuildProps: parsed.rawBuildProps ?? {},
         buildPropPaths: normalizeBuildPropPaths(parsed.buildPropPaths),
         overlayApks: parsed.overlayApks ?? [],
+        libinitInfo: parsed.libinitInfo,
         importedAt: new Date().toISOString(),
       });
+      setInitBytes(null);
+      setInitScan(null);
+      setInitError(null);
+      if (parsed.libinitInfo?.slots && parsed.libinitInfo.slots.length > 0) {
+        const hydrated = hydrateInitSlotSuggestions(parsed.libinitInfo.slots, profile);
+        const keys = hydrated.filter((e) => e.category !== 'value_replace');
+        const vals = hydrated.filter((e) => e.category === 'value_replace');
+        setInitKeyEntries(keys);
+        setInitValueEntries(vals);
+        setInitMode(keys.length > 0 ? 'neutralize' : 'replace');
+      } else {
+        setInitKeyEntries([]);
+        setInitValueEntries([]);
+      }
       setLastSuccess(null);
       notify(`Projet cible chargé : ${parsed.projectName || dir}`);
     } catch (err) {
@@ -356,9 +406,31 @@ export function App() {
     try {
       if (isDesktop && target.sourceType === 'mio-kitchen' && window.myporterDesktop) {
         const defaultOut = target.path.replace(/\/+$/, '') + '_OUT';
+        const activeInitList = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
+        const validInitReplacements = activeInitList
+          .filter(
+            (e) =>
+              e.enabled &&
+              e.newValue.length > 0 &&
+              e.newValue !== e.oldValue &&
+              byteLengthUtf8(e.newValue) <= e.maxBytes
+          )
+          .map((e) => ({ oldValue: e.oldValue, newValue: e.newValue }));
         const res = await window.myporterDesktop.applyBuildProp(
           target.path,
-          { replacements, additions, files: {}, report },
+          {
+            replacements,
+            additions,
+            files: {},
+            report,
+            initPatches:
+              validInitReplacements.length > 0
+                ? {
+                    relativePath: target.libinitInfo?.relativePath,
+                    replacements: validInitReplacements,
+                  }
+                : undefined,
+          },
           outputMode,
           outputMode === 'out' ? defaultOut : undefined
         );
@@ -366,22 +438,30 @@ export function App() {
           outputDir: string;
           backupDir?: string | null;
           changedKeys?: number;
+          initPatch?: { appliedEntries?: number; relativePath?: string } | null;
         };
+        const initApplied = parsed.initPatch?.appliedEntries ?? 0;
         const record: TrialRecord = {
           id: `trial-${Date.now()}`,
-          label: `Essai ${trials.length + 1} · ${profile.codename}`,
+          label: `Essai ${trials.length + 1} · ${profile.codename}${initApplied > 0 ? ' + init' : ''}`,
           createdAt: new Date().toISOString(),
           outputMode,
           outputDir: parsed.outputDir,
           backupDir: parsed.backupDir ?? null,
-          changedCount: parsed.changedKeys ?? changedKeysList.length,
+          changedCount: (parsed.changedKeys ?? changedKeysList.length) + initApplied,
           changedKeys: changedKeysList,
           partitions: touchedParts,
           baseLabel: `${profile.brand} ${profile.model} (${profile.codename})`,
         };
         setLastSuccess(record);
         setTrials((prev) => [record, ...prev]);
-        notify(`${record.changedCount} ligne(s) écrites dans ${parsed.outputDir}`);
+        notify(
+          `${parsed.changedKeys ?? changedKeysList.length} ligne(s) build.prop${
+            initApplied > 0
+              ? ` + ${initApplied} clé(s)/chaîne(s) dans ${parsed.initPatch?.relativePath || 'init'}`
+              : ''
+          } appliquée(s) dans ${parsed.outputDir}`
+        );
         return;
       }
 
@@ -676,6 +756,7 @@ export function App() {
             {step === 'diff' && (
               <DiffOutputView
                 target={target}
+                profileCodename={profile.codename}
                 hits={hits}
                 outputMode={outputMode}
                 isDesktop={isDesktop}
@@ -683,10 +764,77 @@ export function App() {
                 trials={trials}
                 lastError={lastError}
                 lastSuccess={lastSuccess}
+                initMode={initMode}
+                initScan={initScan}
+                initKeyEntries={initKeyEntries}
+                initValueEntries={initValueEntries}
+                initError={initError}
+                hasInitBytes={Boolean(initBytes)}
+                onChangeInitMode={setInitMode}
+                onImportInitFile={async (files) => {
+                  const file = files?.[0];
+                  if (!file) return;
+                  setInitError(null);
+                  try {
+                    const buf = new Uint8Array(await file.arrayBuffer());
+                    const result = scanInitBinary(buf, profile, file.name);
+                    setInitScan(result);
+                    if (!result.isElf) {
+                      setInitBytes(null);
+                      setInitKeyEntries([]);
+                      setInitValueEntries([]);
+                      setInitError(result.error ?? 'Fichier ELF invalide.');
+                      return;
+                    }
+                    setInitBytes(buf);
+                    setInitKeyEntries(result.keyEntries);
+                    setInitValueEntries(result.entries);
+                    setInitMode(result.keyEntries.length > 0 ? 'neutralize' : 'replace');
+                    notify(
+                      `${file.name} analysé (${result.keyEntries.length} clé(s) libinit · ${result.entries.length} valeur(s) autonome(s)${
+                        result.refAnalysis === 'arm64' ? ' · réf. ARM64 vérifiées' : ''
+                      }).`
+                    );
+                  } catch (err) {
+                    setInitError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                onToggleInitEntry={(id) => {
+                  const updater = (prev: InitPatchEntry[]) =>
+                    prev.map((e) => (e.id === id ? { ...e, enabled: !e.enabled } : e));
+                  if (id.startsWith('key:')) setInitKeyEntries(updater);
+                  else setInitValueEntries(updater);
+                }}
+                onUpdateInitEntryValue={(id, value) => {
+                  const updater = (prev: InitPatchEntry[]) =>
+                    prev.map((e) => (e.id === id ? { ...e, newValue: value } : e));
+                  if (id.startsWith('key:')) setInitKeyEntries(updater);
+                  else setInitValueEntries(updater);
+                }}
+                onDownloadPatchedInit={() => {
+                  if (!initBytes) return;
+                  setInitError(null);
+                  try {
+                    const activeList = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
+                    const res = patchInitBinary(initBytes, activeList);
+                    const outName = initScan?.fileName || 'init';
+                    downloadBinaryFile(outName, res.bytes, 'application/octet-stream');
+                    notify(
+                      `${outName} patché (${res.appliedEntries} entrée(s), ${res.replacedOccurrences} occurrence(s), taille identique ${res.bytes.byteLength} octets).`
+                    );
+                  } catch (err) {
+                    setInitError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
                 onChangeOutputMode={setOutputMode}
                 onApply={handleApply}
                 onOpenFolder={(p) => window.myporterDesktop?.openPath(p)}
                 onRestoreTrial={handleRestoreTrial}
+                onDownloadResetpropModule={() => {
+                  const mod = buildResetpropModuleZip(profile);
+                  downloadBinaryFile(mod.fileName, mod.bytes, 'application/zip');
+                  notify(`Module Magisk / KSU généré : ${mod.fileName}`);
+                }}
                 onDownloadReport={() =>
                   downloadTextFile(
                     'RAPPORT_BUILD_PROP.txt',

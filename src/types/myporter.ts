@@ -58,6 +58,46 @@ export interface DeviceProfile {
   updatedAt: string;
 }
 
+export type InitPatchMode = 'neutralize' | 'replace';
+
+export type InitPatchCategory = 'model_brand' | 'other_identity' | 'value_replace';
+
+export interface InitPatchEntry {
+  id: string;
+  oldValue: string;
+  newValue: string;
+  maxBytes: number;
+  offsets: number[];
+  occurrences: number;
+  enabled: boolean;
+  note?: string;
+  category?: InitPatchCategory;
+  refCount?: number;
+  refRisk?: 'safe' | 'caution' | 'high';
+}
+
+export interface InitScanResult {
+  isElf: boolean;
+  isArm64Elf: boolean;
+  refAnalysis: 'arm64' | 'unavailable';
+  fileName: string;
+  fileSize: number;
+  entries: InitPatchEntry[];
+  keyEntries: InitPatchEntry[];
+  embeddedWarnings: string[];
+  error?: string;
+}
+
+export interface LibinitInfo {
+  detected: boolean;
+  binaryPath?: string;
+  relativePath?: string;
+  fileSize?: number;
+  foundStrings: string[];
+  hasOverrides: boolean;
+  slots?: InitPatchEntry[];
+}
+
 export interface TargetProjectData {
   id: string;
   name: string;
@@ -66,6 +106,7 @@ export interface TargetProjectData {
   rawBuildProps: Partial<Record<TargetPartitionName, string>>;
   buildPropPaths: Partial<Record<TargetPartitionName, string>>;
   overlayApks?: string[];
+  libinitInfo?: LibinitInfo;
   importedAt: string;
 }
 
@@ -162,6 +203,10 @@ export interface DesktopBridge {
       additions: Partial<Record<TargetPartitionName, Record<string, string>>>;
       files: Partial<Record<TargetPartitionName, string>>;
       report: string;
+      initPatches?: {
+        relativePath?: string;
+        replacements: Array<{ oldValue: string; newValue: string }>;
+      };
     },
     mode: OutputMode,
     outDir?: string
