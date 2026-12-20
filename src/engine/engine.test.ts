@@ -21,6 +21,7 @@ import {
   parseGithubRepoUrl,
 } from './deviceTreeEngine';
 import {
+  hydrateInitSlotSuggestions,
   patchInitBinary,
   scanInitBinary,
   selectActiveInitEntries,
@@ -360,19 +361,22 @@ test('ELF64 AArch64 scanner decodes ADRP+ADD refs and neutralizes only Model & B
   assert.equal(cpuKey, undefined, 'Protected key ro.product.cpu.abi must never be offered');
   assert.equal(modelKey.refCount, 1);
   assert.equal(brandKey.refCount, 1);
-  assert.equal(modelKey.enabled, true);
-  assert.equal(brandKey.enabled, true);
-  assert.equal(btKey.enabled, true);
+  assert.equal(modelKey.enabled, false, 'Property-key renames must never be auto-enabled (recovery risk)');
+  assert.equal(brandKey.enabled, false, 'Property-key renames must never be auto-enabled (recovery risk)');
+  assert.equal(btKey.enabled, false, 'Property-key renames must never be auto-enabled (recovery risk)');
   assert.equal(deviceKey.enabled, false, 'Non model/brand key must stay unchecked by default');
 
-  const patched = patchInitBinary(img, scan.keyEntries);
+  // Safe value-only mode touches Mi 9T Pro without altering any property key
+  const valueOnly = selectActiveInitEntries('replace', scan.keyEntries, scan.entries);
+  const patched = patchInitBinary(img, valueOnly);
   assert.equal(patched.bytes.byteLength, img.byteLength);
   const patchedRodata = new TextDecoder('ascii').decode(patched.bytes.slice(0x2000, 0x2100));
-  assert.ok(patchedRodata.includes('\0ro.xroduct.model\0'));
-  assert.ok(patchedRodata.includes('\0ro.xroduct.brand\0'));
-  assert.ok(patchedRodata.includes('\0bluetooth.device.default_namx\0'));
+  assert.ok(patchedRodata.includes('\0ro.product.model\0'), 'ro.product.model stays intact');
+  assert.ok(patchedRodata.includes('\0ro.product.brand\0'), 'ro.product.brand stays intact');
+  assert.ok(patchedRodata.includes('\0bluetooth.device.default_name\0'), 'bluetooth key stays intact');
   assert.ok(patchedRodata.includes('\0ro.product.device\0'), 'device key stays intact');
   assert.ok(patchedRodata.includes('\0ro.product.cpu.abi\0'), 'cpu.abi stays intact');
+  assert.ok(patchedRodata.includes('\0MiNote 10\0'), 'Display model replaced cleanly');
 });
 
 test('neutralize mode combines key redirection with standalone Mi 9T Pro fallback and covers vendor/odm/mod_device', () => {
@@ -421,25 +425,26 @@ test('neutralize mode combines key redirection with standalone Mi 9T Pro fallbac
 
   // ro.product. must NEVER be offered as a patch key (would break ro.product.cpu.abi)
   assert.equal(scan.keyEntries.find((k) => k.oldValue === 'ro.product.'), undefined);
-  assert.ok(scan.keyEntries.find((k) => k.oldValue === 'ro.vendor.product.model')?.enabled);
-  assert.ok(scan.keyEntries.find((k) => k.oldValue === 'ro.product.mod_device')?.enabled);
-  assert.equal(scan.keyEntries.find((k) => k.oldValue === 'model')?.enabled, true);
+  assert.equal(scan.keyEntries.find((k) => k.oldValue === 'ro.vendor.product.model')?.enabled, false);
+  assert.equal(scan.keyEntries.find((k) => k.oldValue === 'ro.product.mod_device')?.enabled, false);
+  assert.equal(scan.keyEntries.find((k) => k.oldValue === 'model')?.enabled, false);
 
   // Compact suggestion for 9-byte "Mi 9T Pro" slot when profile is "Xiaomi Mi Note 10 Pro"
   const modelVal = scan.entries.find((e) => e.oldValue === 'Mi 9T Pro')!;
   assert.equal(modelVal.newValue, 'Note10Pro');
 
-  const combined = selectActiveInitEntries('neutralize', scan.keyEntries, scan.entries);
-  assert.ok(combined.some((e) => e.oldValue === 'ro.vendor.product.model'));
-  assert.ok(combined.some((e) => e.oldValue === 'ro.product.mod_device'));
-  assert.ok(combined.some((e) => e.oldValue === 'Mi 9T Pro' && e.newValue === 'Note10Pro'));
+  // Safe default ("replace" mode) patches ONLY the display string "Mi 9T Pro" -> "Note10Pro"
+  const safeValueOnly = selectActiveInitEntries('replace', scan.keyEntries, scan.entries);
+  assert.equal(safeValueOnly.length, 1);
+  assert.equal(safeValueOnly[0].oldValue, 'Mi 9T Pro');
+  assert.equal(safeValueOnly[0].newValue, 'Note10Pro');
 
-  const patched = patchInitBinary(img, combined);
+  const patched = patchInitBinary(img, safeValueOnly);
   assert.equal(patched.bytes.byteLength, img.byteLength);
   const patchedText = new TextDecoder('ascii').decode(patched.bytes.slice(0x2000, 0x2100));
   assert.ok(patchedText.includes('\0ro.product.\0'), 'ro.product. prefix must stay intact');
-  assert.ok(patchedText.includes('\0ro.xendor.product.model\0'));
-  assert.ok(patchedText.includes('\0ro.xroduct.mod_device\0'));
+  assert.ok(patchedText.includes('\0ro.vendor.product.model\0'), 'property keys untouched');
+  assert.ok(patchedText.includes('\0ro.product.mod_device\0'), 'property keys untouched');
   assert.ok(patchedText.includes('\0Note10Pro\0'));
   assert.ok(!patchedText.includes('\0Mi 9T Pro\0'));
 
@@ -456,5 +461,121 @@ test('neutralize mode combines key redirection with standalone Mi 9T Pro fallbac
   );
   assert.ok(bpHits.some((h) => h.key === 'ro.vendor.product.model' && h.enabled));
   assert.ok(bpHits.some((h) => h.key === 'bluetooth.device.default_name' && h.enabled));
+});
+
+test('ARM64 BL→NOP scanner detects safe model call site, flags X0-used ctor as caution, and patches exact 4-byte NOP', () => {
+  const img = new Uint8Array(0x2200);
+  const dv = new DataView(img.buffer);
+
+  // ELF64 LE AArch64 header
+  img.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  dv.setUint16(18, 183, true); // EM_AARCH64
+  dv.setBigUint64(32, 64n, true); // e_phoff
+  dv.setUint16(54, 56, true); // e_phentsize
+  dv.setUint16(56, 2, true); // e_phnum
+
+  // PT_LOAD[0]: RX .text at 0x1000..0x1100
+  dv.setUint32(64, 1, true);
+  dv.setUint32(68, 5, true); // PF_R | PF_X
+  dv.setBigUint64(72, 0x1000n, true);
+  dv.setBigUint64(80, 0x1000n, true);
+  dv.setBigUint64(96, 0x100n, true);
+
+  // PT_LOAD[1]: R .rodata at 0x2000..0x2200
+  const ph1 = 64 + 56;
+  dv.setUint32(ph1, 1, true);
+  dv.setUint32(ph1 + 4, 4, true); // PF_R
+  dv.setBigUint64(ph1 + 8, 0x2000n, true);
+  dv.setBigUint64(ph1 + 16, 0x2000n, true);
+  dv.setBigUint64(ph1 + 32, 0x200n, true);
+
+  const rodataStr = '\0Mi 9T Pro\0raphael\0';
+  img.set(new TextEncoder().encode(rodataStr), 0x2000);
+  const modelOff = 0x2001; // vaddr 0x2001
+
+  const encodeAdrp = (rd: number, immPages: number) => {
+    const imm21 = immPages & 0x1fffff;
+    return (0x90000000 | ((imm21 & 0x3) << 29) | (((imm21 >>> 2) & 0x7ffff) << 5) | (rd & 0x1f)) >>> 0;
+  };
+  const encodeAddImm = (rd: number, rn: number, imm12: number) =>
+    (0x91000000 | ((imm12 & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)) >>> 0;
+  const encodeBl = (fromVa: number, targetVa: number) => {
+    const imm26 = ((targetVa - fromVa) >> 2) & 0x03ffffff;
+    return (0x94000000 | imm26) >>> 0;
+  };
+  const encodeMovzW = (rd: number, imm16: number) =>
+    (0x52800000 | ((imm16 & 0xffff) << 5) | (rd & 0x1f)) >>> 0;
+  const encodeCbzX = (rt: number, immWords: number) =>
+    (0xb4000000 | ((immWords & 0x7ffff) << 5) | (rt & 0x1f)) >>> 0;
+
+  // Safe site #1: ADRP X1, page(0x2000) ; ADD X1, X1, 1 ; MOV W2, #1 ; BL 0x1080 ; ADRP X0, 0x2000
+  dv.setUint32(0x1000, encodeAdrp(1, 1), true);
+  dv.setUint32(0x1004, encodeAddImm(1, 1, modelOff & 0xfff), true);
+  dv.setUint32(0x1008, encodeMovzW(2, 1), true);
+  dv.setUint32(0x100c, encodeBl(0x100c, 0x1080), true);
+  dv.setUint32(0x1010, encodeAdrp(0, 1), true); // harmless overwrite of X0
+
+  // Caution site #2: ADRP X0, page(0x2000) ; ADD X0, X0, 1 ; BL 0x1090 ; CBZ X0, +4
+  dv.setUint32(0x1020, encodeAdrp(0, 1), true);
+  dv.setUint32(0x1024, encodeAddImm(0, 0, modelOff & 0xfff), true);
+  dv.setUint32(0x1028, encodeBl(0x1028, 0x1090), true);
+  dv.setUint32(0x102c, encodeCbzX(0, 4), true); // X0 read immediately after call!
+
+  const scan = scanInitBinary(img, TUCANA_DEVICE_PROFILE, 'init');
+  assert.equal(scan.nopEntries.length, 2, `Expected 2 BL sites, got ${scan.nopEntries.length}`);
+
+  const safeSite = scan.nopEntries.find((e) => e.blOffset === 0x100c)!;
+  const cautionSite = scan.nopEntries.find((e) => e.blOffset === 0x1028)!;
+  assert.ok(safeSite && cautionSite);
+
+  assert.equal(safeSite.refRisk, 'safe');
+  assert.equal(safeSite.enabled, true);
+  assert.equal(safeSite.argReg, 'X1');
+  assert.equal(safeSite.targetString, 'Mi 9T Pro');
+  assert.equal(safeSite.blTargetVa, '0x1080');
+
+  assert.equal(cautionSite.refRisk, 'caution');
+  assert.equal(cautionSite.enabled, false, 'BL whose X0 return is checked must stay unchecked');
+  assert.match(cautionSite.safetyReason ?? '', /X0/i);
+
+  // Hydration preserves safe=enabled, caution=disabled
+  const hydrated = hydrateInitSlotSuggestions(
+    [{ ...safeSite, enabled: false }, { ...cautionSite, enabled: true }],
+    TUCANA_DEVICE_PROFILE
+  );
+  assert.equal(hydrated[0].enabled, true);
+  assert.equal(hydrated[1].enabled, false);
+
+  // selectActiveInitEntries in 'nop' mode picks only the safe BL site
+  const active = selectActiveInitEntries('nop', scan.keyEntries, scan.entries, scan.nopEntries);
+  assert.equal(active.length, 1);
+  assert.equal(active[0].blOffset, 0x100c);
+
+  // Patching writes exact ARM64 NOP (1f2003d5) without touching .rodata or caution site
+  const patched = patchInitBinary(img, active);
+  assert.equal(patched.bytes.byteLength, img.byteLength);
+  assert.equal(patched.appliedEntries, 1);
+  assert.equal(patched.replacedOccurrences, 1);
+
+  const pdv = new DataView(patched.bytes.buffer);
+  assert.equal(pdv.getUint32(0x100c, true), 0xd503201f); // 1f 20 03 d5 LE
+  assert.equal(pdv.getUint32(0x1028, true), dv.getUint32(0x1028, true)); // untouched caution BL
+
+  // "Mi 9T Pro" in .rodata stays 100% untouched (zero truncation; build.prop wins full name!)
+  const roText = new TextDecoder('ascii').decode(patched.bytes.slice(0x2000, 0x2040));
+  assert.ok(roText.includes('\0Mi 9T Pro\0'));
+
+  // expectedHex mismatch guard aborts cleanly
+  assert.throws(() =>
+    patchInitBinary(img, [{ ...safeSite, expectedHex: 'deadbeef' }])
+  );
+
+  // Out-of-bounds / non-aligned offset guard aborts cleanly
+  assert.throws(() =>
+    patchInitBinary(img, [{ ...safeSite, blOffset: 0x100d }])
+  );
+  assert.throws(() =>
+    patchInitBinary(img, [{ ...safeSite, blOffset: 0x2004 }])
+  );
 });
 

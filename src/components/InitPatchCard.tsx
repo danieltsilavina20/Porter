@@ -14,6 +14,7 @@ interface InitPatchCardProps {
   isDesktop: boolean;
   initMode: InitPatchMode;
   initScan: InitScanResult | null;
+  initNopEntries: InitPatchEntry[];
   initKeyEntries: InitPatchEntry[];
   initValueEntries: InitPatchEntry[];
   initError: string | null;
@@ -53,6 +54,7 @@ export function InitPatchCard({
   isDesktop,
   initMode,
   initScan,
+  initNopEntries,
   initKeyEntries,
   initValueEntries,
   initError,
@@ -69,14 +71,16 @@ export function InitPatchCard({
   const visibleEntries = initMode === 'neutralize' ? initKeyEntries : initValueEntries;
   const modelBrandKeys = initKeyEntries.filter((e) => e.category !== 'other_identity');
   const otherKeys = initKeyEntries.filter((e) => e.category === 'other_identity');
+  const safeNopCount = initNopEntries.filter((e) => e.refRisk === 'safe').length;
 
-  const hasOverLimit = visibleEntries.some(
-    (e) => e.enabled && byteLengthUtf8(e.newValue) > e.maxBytes
-  );
+  const hasOverLimit =
+    initMode !== 'nop' &&
+    visibleEntries.some((e) => e.enabled && byteLengthUtf8(e.newValue) > e.maxBytes);
   const activeValidCount = selectActiveInitEntries(
     initMode,
     initKeyEntries,
-    initValueEntries
+    initValueEntries,
+    initNopEntries
   ).length;
   const modelFallbackEntries = initValueEntries.filter((e) =>
     /^(mi 9t pro|mi 9t|redmi k20 pro|redmi k20)$/i.test(e.oldValue)
@@ -149,6 +153,53 @@ export function InitPatchCard({
     );
   };
 
+  const renderNopRow = (entry: InitPatchEntry) => {
+    const blOffHex = `0x${(entry.blOffset ?? entry.offsets[0] ?? 0).toString(16)}`;
+    const isSafe = entry.refRisk === 'safe';
+    return (
+      <div
+        key={entry.id}
+        className="px-4 py-3 flex flex-col lg:flex-row lg:items-start gap-2.5 text-[13px]"
+      >
+        <label className="inline-flex items-center gap-2.5 lg:w-52 shrink-0 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={entry.enabled}
+            onChange={() => onToggleEntry(entry.id)}
+            className="rounded border-[#D1D5DB] text-[#2563EB]"
+          />
+          <span className="font-mono text-[#991B1B] bg-[#FEF2F2] px-2 py-0.5 rounded text-[11.5px] whitespace-nowrap">
+            {blOffHex} · {entry.oldValue}
+          </span>
+        </label>
+
+        <div className="flex-1 flex flex-col gap-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="hidden sm:inline text-[#9CA3AF]">→</span>
+            <span className="font-mono text-[11.5px] text-[#166534] bg-[#F0FDF4] px-2 py-0.5 rounded whitespace-nowrap shrink-0">
+              NOP (1f2003d5)
+            </span>
+            <span className="font-mono text-[11px] text-[#6B7280] tabular-nums shrink-0">
+              4/4 o
+            </span>
+            {entry.argReg && entry.targetString && (
+              <span className="font-mono text-[11.5px] text-[#374151] shrink-0">
+                {entry.argReg} ← « {entry.targetString} »
+              </span>
+            )}
+          </div>
+          <div
+            className={`text-[12px] leading-snug sm:pl-5 ${
+              isSafe ? 'text-[#15803D]' : 'text-[#B45309]'
+            }`}
+          >
+            {entry.safetyReason ?? entry.note}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <section className="rounded-xl border border-[#E5E7EB] bg-white p-5 space-y-4">
       <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
@@ -190,14 +241,14 @@ export function InitPatchCard({
         <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#F3F4F6] rounded-lg">
           <button
             type="button"
-            onClick={() => onChangeInitMode('neutralize')}
+            onClick={() => onChangeInitMode('nop')}
             className={`px-3 py-1.5 text-[12.5px] font-medium rounded-md cursor-pointer ${
-              initMode === 'neutralize'
+              initMode === 'nop'
                 ? 'bg-white text-[#111827] shadow-xs'
                 : 'text-[#6B7280] hover:text-[#111827]'
             }`}
           >
-            Laisser build.prop décider (Modèle &amp; Marque)
+            Appel ARM64 BL→NOP (nom complet{safeNopCount > 0 ? ` · ${safeNopCount}` : ''})
           </button>
           <button
             type="button"
@@ -208,8 +259,31 @@ export function InitPatchCard({
                 : 'text-[#6B7280] hover:text-[#111827]'
             }`}
           >
-            Remplacer les valeurs (≤ taille)
+            Valeurs seules (≤ 9 o)
           </button>
+          <button
+            type="button"
+            onClick={() => onChangeInitMode('neutralize')}
+            className={`px-3 py-1.5 text-[12.5px] font-medium rounded-md cursor-pointer ${
+              initMode === 'neutralize'
+                ? 'bg-white text-[#111827] shadow-xs'
+                : 'text-[#6B7280] hover:text-[#111827]'
+            }`}
+          >
+            Renommer des clés (risqué)
+          </button>
+        </div>
+      )}
+
+      {initMode === 'nop' && (isDesktopProjectWithInit || hasInitBytes) && (
+        <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-[12.5px] text-[#1E40AF]">
+          Remplace uniquement l’instruction <span className="font-mono">BL</span> qui charge le modèle codé en dur par <span className="font-mono">NOP (1f2003d5)</span> : <strong>0 clé inventée</strong> (SELinux <span className="font-mono">property_contexts</span> intact), aucune troncature (<span className="font-mono">build.prop</span> gagne avec le nom complet). Conservez <span className="font-mono">init.bak</span> et testez le 1er démarrage avec DSU Sideloader.
+        </div>
+      )}
+
+      {initMode === 'neutralize' && (isDesktopProjectWithInit || hasInitBytes) && (
+        <div className="rounded-lg border border-[#FCD34D] bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E]">
+          Attention : renommer des clés système (<span className="font-mono">ro.xroduct.*</span>, <span className="font-mono">*_namx</span>) crée des propriétés absentes de <span className="font-mono">property_contexts</span> et a provoqué un retour vers recovery sur Android 16. Préférez <strong>Appel ARM64 BL→NOP</strong> ou <strong>Valeurs seules</strong>.
         </div>
       )}
 
@@ -219,7 +293,7 @@ export function InitPatchCard({
         </div>
       )}
 
-      {(initKeyEntries.length > 0 || initValueEntries.length > 0) && (
+      {(initNopEntries.length > 0 || initKeyEntries.length > 0 || initValueEntries.length > 0) && (
         <div className="border border-[#E5E7EB] rounded-lg overflow-hidden">
           <div className="bg-[#F9FAFB] px-4 py-2 border-b border-[#E5E7EB] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#6B7280]">
             <span>
@@ -240,10 +314,20 @@ export function InitPatchCard({
             </span>
           </div>
 
-          {initMode === 'neutralize' ? (
+          {initMode === 'nop' ? (
+            initNopEntries.length === 0 ? (
+              <div className="px-4 py-5 text-[12.5px] text-[#6B7280]">
+                Aucun appel direct <span className="font-mono">BL</span> ARM64 vers le modèle n’a été détecté dans ce binaire (la chaîne peut être rangée dans un tableau de données <span className="font-mono">.data</span>). Utilisez l’onglet <strong>Valeurs seules (≤ 9 o)</strong> : aucune clé modifiée.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#F0F1F3]">
+                {initNopEntries.map(renderNopRow)}
+              </div>
+            )
+          ) : initMode === 'neutralize' ? (
             visibleEntries.length === 0 && modelFallbackEntries.length === 0 ? (
               <div className="px-4 py-5 text-[12.5px] text-[#6B7280]">
-                Aucune clé autonome de <span className="font-mono">libinit</span> trouvée dans ce fichier. Essayez l’onglet <strong>Remplacer les valeurs</strong>.
+                Aucune clé autonome de <span className="font-mono">libinit</span> trouvée dans ce fichier. Essayez l’onglet <strong>Valeurs seules</strong>.
               </div>
             ) : (
               <div>
@@ -286,11 +370,15 @@ export function InitPatchCard({
         </div>
       )}
 
-      {initScan && initScan.isElf && initKeyEntries.length === 0 && initValueEntries.length === 0 && (
-        <p className="text-[12.5px] text-[#6B7280]">
-          Aucune clé ou chaîne autonome de <span className="font-mono">libinit</span> n’a été trouvée dans ce fichier ELF ({formatFileSize(initScan.fileSize)}).
-        </p>
-      )}
+      {initScan &&
+        initScan.isElf &&
+        initNopEntries.length === 0 &&
+        initKeyEntries.length === 0 &&
+        initValueEntries.length === 0 && (
+          <p className="text-[12.5px] text-[#6B7280]">
+            Aucune clé ou chaîne autonome de <span className="font-mono">libinit</span> n’a été trouvée dans ce fichier ELF ({formatFileSize(initScan.fileSize)}).
+          </p>
+        )}
 
       {initScan && initScan.embeddedWarnings.length > 0 && initMode === 'replace' && (
         <ul className="space-y-1 text-[12px] text-[#6B7280]">
@@ -300,7 +388,7 @@ export function InitPatchCard({
         </ul>
       )}
 
-      <div className="flex flex-col sm:flex-row sm:items-center gap-x-6 gap-y-2 text-[12px] text-[#6B7280] pt-1">
+      <div className="flex flex-col sm:flex-row sm:items-start gap-x-6 gap-y-2 text-[12px] text-[#6B7280] pt-1">
         {!isDesktopProjectWithInit && (
           <details>
             <summary className="cursor-pointer hover:text-[#111827] select-none">

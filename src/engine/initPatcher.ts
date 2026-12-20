@@ -11,6 +11,8 @@ const EM_AARCH64 = 183;
 const PT_LOAD = 1;
 const PF_X = 1;
 const PF_R = 4;
+const ARM64_NOP_INSN = 0xd503201f;
+const ARM64_NOP_HEX = '1f2003d5';
 
 const MIUI_VERSION_RE = /V\d+\.\d+\.\d+\.\d+\.[A-Z]{7}/g;
 
@@ -413,6 +415,188 @@ function countArm64ReferencesForVaddrs(
   return counts;
 }
 
+function uint32ToLeHex(insn: number): string {
+  const b0 = insn & 0xff;
+  const b1 = (insn >>> 8) & 0xff;
+  const b2 = (insn >>> 16) & 0xff;
+  const b3 = (insn >>> 24) & 0xff;
+  return [b0, b1, b2, b3].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function isArm64Bl(insn: number): boolean {
+  return ((insn & 0xfc000000) >>> 0) === 0x94000000;
+}
+
+function isArm64BranchOrRet(insn: number): boolean {
+  if (((insn & 0xfc000000) >>> 0) === 0x14000000) return true; // B imm26
+  if (((insn & 0x7e000000) >>> 0) === 0x34000000) return true; // CBZ/CBNZ (32/64-bit)
+  if (((insn & 0x7e000000) >>> 0) === 0x36000000) return true; // TBZ/TBNZ (32/64-bit)
+  if (((insn & 0xff000010) >>> 0) === 0x54000000) return true; // B.cond
+  if (((insn & 0xfffffc1f) >>> 0) === 0xd65f0000) return true; // RET
+  if (((insn & 0xfffffc1f) >>> 0) === 0xd61f0000) return true; // BR
+  return false;
+}
+
+function isArm64X0UsedAfterCall(dv: DataView, segEnd: number, nextOff: number): boolean {
+  for (let k = 0; k < 2; k++) {
+    const off = nextOff + k * 4;
+    if (off + 4 > segEnd) break;
+    const next = dv.getUint32(off, true);
+    if (next === ARM64_NOP_INSN) continue;
+    // CBZ / CBNZ X0 or W0
+    if (((next & 0x7e000000) >>> 0) === 0x34000000 && (next & 0x1f) === 0) return true;
+    // TBZ / TBNZ X0 or W0
+    if (((next & 0x7e000000) >>> 0) === 0x36000000 && (next & 0x1f) === 0) return true;
+    // LDR / STR unsigned imm with base X0
+    if (((next & 0x3b000000) >>> 0) === 0x39000000 && ((next >>> 5) & 0x1f) === 0) return true;
+    // MOV Xd, X0 (ORR Xd, XZR, X0)
+    if (((next & 0xffe0ffe0) >>> 0) === 0xaa0003e0 && ((next >>> 16) & 0x1f) === 0) return true;
+    // Stops inspecting if X0 is immediately overwritten (e.g. ADRP X0, ... or MOV X0, ...)
+    const rd = next & 0x1f;
+    if (((next & 0x9f000000) >>> 0) === 0x90000000 && rd === 0) return false;
+    if (isArm64BranchOrRet(next)) return false;
+  }
+  return false;
+}
+
+function findArm64NopCandidates(
+  bytes: Uint8Array,
+  loads: PtLoadSegment[],
+  vaddrToLabel: Map<number, string>
+): InitPatchEntry[] {
+  if (vaddrToLabel.size === 0) return [];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const targetPages = new Set<number>();
+  for (const va of vaddrToLabel.keys()) {
+    targetPages.add(Math.floor(va / 4096) * 4096);
+  }
+
+  const results: InitPatchEntry[] = [];
+  const seenBlOffsets = new Set<number>();
+
+  for (const seg of loads) {
+    if ((seg.flags & PF_X) === 0) continue;
+    const segEnd = seg.offset + seg.filesz;
+    const regPage: Array<number | null> = new Array(32).fill(null);
+
+    const inspectLoad = (loadOff: number, rd: number, targetVa: number) => {
+      const label = vaddrToLabel.get(targetVa);
+      if (!label || rd > 15) return;
+
+      let trackedReg = rd;
+      let sawInterveningCall = false;
+      const maxLook = Math.min(segEnd - 4, loadOff + 12 * 4);
+
+      for (let scanOff = loadOff + 4; scanOff <= maxLook; scanOff += 4) {
+        const cur = dv.getUint32(scanOff, true);
+        // Track MOV Xd, Xtracked (ORR Xd, XZR, Xm)
+        if (((cur & 0xffe0ffe0) >>> 0) === 0xaa0003e0) {
+          const dst = cur & 0x1f;
+          const src = (cur >>> 16) & 0x1f;
+          if (src === trackedReg && dst <= 7) {
+            trackedReg = dst;
+            continue;
+          }
+          if (dst === trackedReg) break;
+        }
+        if (isArm64Bl(cur)) {
+          if (seenBlOffsets.has(scanOff)) break;
+          let imm26 = cur & 0x03ffffff;
+          if ((imm26 & (1 << 25)) !== 0) imm26 -= 1 << 26;
+          const pc = seg.vaddr + (scanOff - seg.offset);
+          const calleeVa = pc + imm26 * 4;
+          const x0Used = isArm64X0UsedAfterCall(dv, segEnd, scanOff + 4);
+          const inArgReg = trackedReg <= 3;
+          const isSafe = inArgReg && !sawInterveningCall && !x0Used;
+          const reason = isSafe
+            ? `Appel direct (${`X${trackedReg}`} ← « ${label} »), retour X0 ignoré.`
+            : x0Used
+              ? `Retour X0 lu juste après l’appel (constructeur C++ possible) — décoché par sécurité.`
+              : sawInterveningCall
+                ? `Un autre appel précède ce BL — décoché par sécurité.`
+                : `Registre X${trackedReg} non standard — décoché par sécurité.`;
+
+          seenBlOffsets.add(scanOff);
+          results.push({
+            id: `nop:${scanOff.toString(16)}`,
+            kind: 'arm64_nop',
+            category: 'arm64_nop',
+            oldValue: `BL 0x${calleeVa.toString(16)}`,
+            newValue: 'NOP (1f2003d5)',
+            maxBytes: 4,
+            offsets: [scanOff],
+            occurrences: 1,
+            blOffset: scanOff,
+            blTargetVa: `0x${calleeVa.toString(16)}`,
+            expectedHex: uint32ToLeHex(cur),
+            argReg: `X${trackedReg}`,
+            targetString: label,
+            refRisk: isSafe ? 'safe' : 'caution',
+            enabled: isSafe,
+            safetyReason: reason,
+            note: reason,
+          });
+          break;
+        }
+        if (isArm64BranchOrRet(cur)) break;
+        // Stop if another ADRP overwrites our tracked register before BL
+        if (((cur & 0x9f000000) >>> 0) === 0x90000000 && (cur & 0x1f) === trackedReg) {
+          break;
+        }
+        // Mark if an unexpected BLR happened
+        if (((cur & 0xfffffc1f) >>> 0) === 0xd63f0000) {
+          sawInterveningCall = true;
+        }
+      }
+    };
+
+    for (let off = seg.offset; off + 4 <= segEnd; off += 4) {
+      const insn = dv.getUint32(off, true);
+      const pc = seg.vaddr + (off - seg.offset);
+
+      if (((insn & 0x9f000000) >>> 0) === 0x90000000) {
+        const rd = insn & 0x1f;
+        const immlo = (insn >>> 29) & 0x3;
+        const immhi = (insn >>> 5) & 0x7ffff;
+        let imm = (immhi << 2) | immlo;
+        if ((imm & (1 << 20)) !== 0) imm -= 1 << 21;
+        const page = Math.floor(pc / 4096) * 4096 + imm * 4096;
+        regPage[rd] = targetPages.has(page) ? page : null;
+        continue;
+      }
+
+      if (((insn & 0xffc00000) >>> 0) === 0x91000000) {
+        const rn = (insn >>> 5) & 0x1f;
+        const rd = insn & 0x1f;
+        const basePage = regPage[rn];
+        if (basePage !== null) {
+          const va = basePage + ((insn >>> 10) & 0xfff);
+          if (vaddrToLabel.has(va)) {
+            inspectLoad(off, rd, va);
+          }
+        }
+        if (rd !== rn) regPage[rd] = null;
+        continue;
+      }
+
+      if (((insn & 0x9f000000) >>> 0) === 0x10000000) {
+        const rd = insn & 0x1f;
+        const immlo = (insn >>> 29) & 0x3;
+        const immhi = (insn >>> 5) & 0x7ffff;
+        let imm = (immhi << 2) | immlo;
+        if ((imm & (1 << 20)) !== 0) imm -= 1 << 21;
+        const va = pc + imm;
+        if (vaddrToLabel.has(va)) {
+          inspectLoad(off, rd, va);
+        }
+        regPage[rd] = null;
+      }
+    }
+  }
+
+  return results;
+}
+
 function bytesEqualAt(haystack: Uint8Array, offset: number, needle: Uint8Array): boolean {
   if (offset < 0 || offset + needle.byteLength > haystack.byteLength) return false;
   for (let i = 0; i < needle.byteLength; i++) {
@@ -549,6 +733,7 @@ export function scanInitBinary(
       fileSize: bytes.byteLength,
       entries: [],
       keyEntries: [],
+      nopEntries: [],
       embeddedWarnings: [],
       error: 'Ce fichier n’est pas un binaire ELF Android valide (en-tête 0x7F ELF absent).',
     };
@@ -698,11 +883,8 @@ export function scanInitBinary(
       spec.oldKey === 'manufacturer' ||
       spec.oldKey === 'marketname';
     const risk = classifyRefRisk(refs, refAnalysis, isGenericBare);
-    const maxAuto = spec.maxAutoRefs ?? 2;
-    const defaultEnabled =
-      spec.category === 'model_brand' &&
-      risk === 'safe' &&
-      (!spec.defaultSafeOnly || (refs !== undefined && refs <= maxAuto));
+    // Disabled by default: renaming property keys to names absent from plat_property_contexts
+    // (e.g. ro.xroduct.brand) caused an Android 16 recovery reboot on real hardware.
     return {
       id: `key:${spec.oldKey}`,
       oldValue: spec.oldKey,
@@ -710,7 +892,7 @@ export function scanInitBinary(
       maxBytes: byteLengthUtf8(spec.oldKey),
       offsets,
       occurrences: offsets.length,
-      enabled: defaultEnabled,
+      enabled: false,
       category: spec.category,
       refCount: refs,
       refRisk: risk,
@@ -735,6 +917,24 @@ export function scanInitBinary(
     };
   });
 
+  const nopTargetVaToLabel = new Map<number, string>();
+  if (canAnalyzeRefs) {
+    for (const v of foundValues) {
+      // Only target display-model strings and MIUI version strings for BL→NOP
+      // (never NOP generic codename lookups that might feed hardware/NFC checks).
+      const isDisplayModel = STANDALONE_MODEL_CANDIDATES.some(
+        (m) => m.toLowerCase() === v.oldValue.toLowerCase()
+      );
+      if (!isDisplayModel) continue;
+      for (const va of v.vaddrs) {
+        nopTargetVaToLabel.set(va, v.oldValue);
+      }
+    }
+  }
+  const nopEntries = canAnalyzeRefs
+    ? findArm64NopCandidates(bytes, elf.loads, nopTargetVaToLabel)
+    : [];
+
   return {
     isElf: true,
     isArm64Elf: elf.isElf64LE && elf.isArm64,
@@ -743,6 +943,7 @@ export function scanInitBinary(
     fileSize: bytes.byteLength,
     entries,
     keyEntries,
+    nopEntries,
     embeddedWarnings,
   };
 }
@@ -757,25 +958,23 @@ export function hydrateInitSlotSuggestions(
 ): InitPatchEntry[] {
   const specMap = new Map(LIBINIT_KEY_SPECS.map((s) => [s.oldKey, s]));
   return slots.map((slot) => {
+    if (slot.kind === 'arm64_nop' || slot.category === 'arm64_nop') {
+      return {
+        ...slot,
+        kind: 'arm64_nop',
+        category: 'arm64_nop',
+        newValue: 'NOP (1f2003d5)',
+        enabled: slot.refRisk === 'safe',
+        note: slot.safetyReason ?? slot.note,
+      };
+    }
     const keySpec = specMap.get(slot.oldValue);
     if (keySpec) {
-      const isGenericBare =
-        keySpec.oldKey.startsWith('.') ||
-        keySpec.oldKey === 'model' ||
-        keySpec.oldKey === 'brand' ||
-        keySpec.oldKey === 'manufacturer' ||
-        keySpec.oldKey === 'marketname';
-      const risk = slot.refRisk ?? (isGenericBare ? 'caution' : 'safe');
-      const maxAuto = keySpec.maxAutoRefs ?? 2;
-      const enabled =
-        keySpec.category === 'model_brand' &&
-        risk === 'safe' &&
-        (!keySpec.defaultSafeOnly || (slot.refCount !== undefined && slot.refCount <= maxAuto));
       return {
         ...slot,
         newValue: keySpec.newKey,
         category: keySpec.category,
-        enabled,
+        enabled: false,
         note: keySpec.label,
       };
     }
@@ -827,8 +1026,43 @@ export function patchInitBinary(
   let appliedEntries = 0;
   let replacedOccurrences = 0;
 
+  const elf = parseElf64Info(originalBytes);
+
   for (const entry of entries) {
     if (!entry.enabled) continue;
+    if (entry.kind === 'arm64_nop' || entry.category === 'arm64_nop') {
+      const blOff = entry.blOffset ?? entry.offsets[0];
+      if (blOff === undefined || blOff < ELF_HEADER_MIN_GUARD || blOff % 4 !== 0 || blOff + 4 > out.byteLength) {
+        throw new Error(`Offset BL ARM64 invalide (${blOff}) — patch annulé.`);
+      }
+      const inExecLoad = elf.loads.some(
+        (seg) => (seg.flags & PF_X) !== 0 && blOff >= seg.offset && blOff + 4 <= seg.offset + seg.filesz
+      );
+      if (!elf.isArm64 || !inExecLoad) {
+        throw new Error(`Offset 0x${blOff.toString(16)} hors segment exécutable ARM64 — patch annulé.`);
+      }
+      const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      const currentInsn = dv.getUint32(blOff, true);
+      const currentHex = uint32ToLeHex(currentInsn);
+      if (entry.expectedHex && currentHex !== entry.expectedHex.toLowerCase()) {
+        throw new Error(
+          `Instruction modifiée à 0x${blOff.toString(16)} (attendu ${entry.expectedHex}, lu ${currentHex}) — patch annulé.`
+        );
+      }
+      if (!isArm64Bl(currentInsn)) {
+        throw new Error(
+          `L’instruction à 0x${blOff.toString(16)} (${currentHex}) n’est pas un BL ARM64 valide — patch annulé.`
+        );
+      }
+      dv.setUint32(blOff, ARM64_NOP_INSN, true);
+      if (uint32ToLeHex(dv.getUint32(blOff, true)) !== ARM64_NOP_HEX) {
+        throw new Error('Vérification NOP échouée — patch annulé.');
+      }
+      appliedEntries += 1;
+      replacedOccurrences += 1;
+      continue;
+    }
+
     if (entry.category !== 'value_replace' && PROTECTED_INIT_KEYS_RE.test(entry.oldValue)) {
       throw new Error(`Clé système critique interdite : « ${entry.oldValue} ».`);
     }
@@ -884,28 +1118,38 @@ export function patchInitBinary(
 
 /**
  * Single source of truth for active init patch entries.
- * In "neutralize" mode, ALSO includes standalone display-model values (e.g. "Mi 9T Pro")
- * as defense-in-depth against libinit binaries using set_ro_build_prop("model", "Mi 9T Pro").
+ * - "nop" mode: exact 4-byte AArch64 BL → NOP on verified display-model call sites (0 keys renamed, full build.prop length!)
+ * - "replace" mode: standalone value-only C-string edits (0 keys renamed)
+ * - "neutralize" mode (expert/risky): opt-in key renaming + standalone display-model fallback
  */
 export function selectActiveInitEntries(
-  mode: 'neutralize' | 'replace',
+  mode: 'nop' | 'neutralize' | 'replace',
   keyEntries: InitPatchEntry[],
-  valueEntries: InitPatchEntry[]
+  valueEntries: InitPatchEntry[],
+  nopEntries: InitPatchEntry[] = []
 ): InitPatchEntry[] {
-  const isValid = (e: InitPatchEntry) =>
+  const isValidString = (e: InitPatchEntry) =>
     e.enabled &&
     e.newValue.length > 0 &&
     e.newValue !== e.oldValue &&
     byteLengthUtf8(e.newValue) <= e.maxBytes;
 
+  if (mode === 'nop') {
+    return nopEntries.filter(
+      (e) =>
+        e.enabled &&
+        (e.kind === 'arm64_nop' || e.category === 'arm64_nop') &&
+        (e.blOffset !== undefined || e.offsets.length > 0)
+    );
+  }
   if (mode === 'replace') {
-    return valueEntries.filter(isValid);
+    return valueEntries.filter(isValidString);
   }
   const modelFallback = valueEntries.filter(
     (e) =>
-      isValid(e) &&
+      isValidString(e) &&
       STANDALONE_MODEL_CANDIDATES.some((m) => m.toLowerCase() === e.oldValue.toLowerCase())
   );
-  return [...keyEntries.filter(isValid), ...modelFallback];
+  return [...keyEntries.filter(isValidString), ...modelFallback];
 }
 

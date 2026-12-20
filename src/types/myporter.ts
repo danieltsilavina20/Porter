@@ -58,9 +58,9 @@ export interface DeviceProfile {
   updatedAt: string;
 }
 
-export type InitPatchMode = 'neutralize' | 'replace';
+export type InitPatchMode = 'nop' | 'replace' | 'neutralize';
 
-export type InitPatchCategory = 'model_brand' | 'other_identity' | 'value_replace';
+export type InitPatchCategory = 'arm64_nop' | 'model_brand' | 'other_identity' | 'value_replace';
 
 export interface InitPatchEntry {
   id: string;
@@ -74,6 +74,13 @@ export interface InitPatchEntry {
   category?: InitPatchCategory;
   refCount?: number;
   refRisk?: 'safe' | 'caution' | 'high';
+  kind?: 'string' | 'arm64_nop';
+  blOffset?: number;
+  blTargetVa?: string;
+  expectedHex?: string;
+  argReg?: string;
+  targetString?: string;
+  safetyReason?: string;
 }
 
 export interface InitScanResult {
@@ -84,6 +91,7 @@ export interface InitScanResult {
   fileSize: number;
   entries: InitPatchEntry[];
   keyEntries: InitPatchEntry[];
+  nopEntries: InitPatchEntry[];
   embeddedWarnings: string[];
   error?: string;
 }
@@ -205,7 +213,13 @@ export interface DesktopBridge {
       report: string;
       initPatches?: {
         relativePath?: string;
-        replacements: Array<{ oldValue: string; newValue: string }>;
+        replacements: Array<{
+          oldValue: string;
+          newValue: string;
+          kind?: 'string' | 'arm64_nop';
+          blOffset?: number;
+          expectedHex?: string;
+        }>;
       };
     },
     mode: OutputMode,

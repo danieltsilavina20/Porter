@@ -136,9 +136,10 @@ export function App() {
   const [lastSuccess, setLastSuccess] = useState<TrialRecord | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  const [initMode, setInitMode] = useState<InitPatchMode>('neutralize');
+  const [initMode, setInitMode] = useState<InitPatchMode>('nop');
   const [initBytes, setInitBytes] = useState<Uint8Array | null>(null);
   const [initScan, setInitScan] = useState<InitScanResult | null>(null);
+  const [initNopEntries, setInitNopEntries] = useState<InitPatchEntry[]>([]);
   const [initKeyEntries, setInitKeyEntries] = useState<InitPatchEntry[]>([]);
   const [initValueEntries, setInitValueEntries] = useState<InitPatchEntry[]>([]);
   const [initError, setInitError] = useState<string | null>(null);
@@ -169,12 +170,17 @@ export function App() {
     if (initBytes) return;
     if (target.libinitInfo?.slots && target.libinitInfo.slots.length > 0) {
       const hydrated = hydrateInitSlotSuggestions(target.libinitInfo.slots, profile);
-      const keys = hydrated.filter((e) => e.category !== 'value_replace');
+      const nops = hydrated.filter((e) => e.category === 'arm64_nop' || e.kind === 'arm64_nop');
+      const keys = hydrated.filter(
+        (e) => e.category !== 'value_replace' && e.category !== 'arm64_nop' && e.kind !== 'arm64_nop'
+      );
       const vals = hydrated.filter((e) => e.category === 'value_replace');
+      setInitNopEntries(nops);
       setInitKeyEntries(keys);
       setInitValueEntries(vals);
-      setInitMode(keys.length > 0 ? 'neutralize' : 'replace');
+      setInitMode(nops.some((n) => n.enabled) ? 'nop' : 'replace');
     } else if (target.sourceType === 'mio-kitchen') {
+      setInitNopEntries([]);
       setInitKeyEntries([]);
       setInitValueEntries([]);
     }
@@ -225,12 +231,17 @@ export function App() {
       setInitError(null);
       if (parsed.libinitInfo?.slots && parsed.libinitInfo.slots.length > 0) {
         const hydrated = hydrateInitSlotSuggestions(parsed.libinitInfo.slots, profile);
-        const keys = hydrated.filter((e) => e.category !== 'value_replace');
+        const nops = hydrated.filter((e) => e.category === 'arm64_nop' || e.kind === 'arm64_nop');
+        const keys = hydrated.filter(
+          (e) => e.category !== 'value_replace' && e.category !== 'arm64_nop' && e.kind !== 'arm64_nop'
+        );
         const vals = hydrated.filter((e) => e.category === 'value_replace');
+        setInitNopEntries(nops);
         setInitKeyEntries(keys);
         setInitValueEntries(vals);
-        setInitMode(keys.length > 0 ? 'neutralize' : 'replace');
+        setInitMode(nops.some((n) => n.enabled) ? 'nop' : 'replace');
       } else {
+        setInitNopEntries([]);
         setInitKeyEntries([]);
         setInitValueEntries([]);
       }
@@ -409,8 +420,19 @@ export function App() {
         const validInitReplacements = selectActiveInitEntries(
           initMode,
           initKeyEntries,
-          initValueEntries
-        ).map((e) => ({ oldValue: e.oldValue, newValue: e.newValue }));
+          initValueEntries,
+          initNopEntries
+        ).map((e) =>
+          e.kind === 'arm64_nop' || e.category === 'arm64_nop'
+            ? {
+                oldValue: e.oldValue,
+                newValue: e.newValue,
+                kind: 'arm64_nop' as const,
+                blOffset: e.blOffset ?? e.offsets[0],
+                expectedHex: e.expectedHex,
+              }
+            : { oldValue: e.oldValue, newValue: e.newValue }
+        );
         const res = await window.myporterDesktop.applyBuildProp(
           target.path,
           {
@@ -453,7 +475,7 @@ export function App() {
         notify(
           `${parsed.changedKeys ?? changedKeysList.length} ligne(s) build.prop${
             initApplied > 0
-              ? ` + ${initApplied} clé(s)/chaîne(s) dans ${parsed.initPatch?.relativePath || 'init'}`
+              ? ` + ${initApplied} patch(s) dans ${parsed.initPatch?.relativePath || 'init'}`
               : ''
           } appliquée(s) dans ${parsed.outputDir}`
         );
@@ -761,6 +783,7 @@ export function App() {
                 lastSuccess={lastSuccess}
                 initMode={initMode}
                 initScan={initScan}
+                initNopEntries={initNopEntries}
                 initKeyEntries={initKeyEntries}
                 initValueEntries={initValueEntries}
                 initError={initError}
@@ -776,18 +799,20 @@ export function App() {
                     setInitScan(result);
                     if (!result.isElf) {
                       setInitBytes(null);
+                      setInitNopEntries([]);
                       setInitKeyEntries([]);
                       setInitValueEntries([]);
                       setInitError(result.error ?? 'Fichier ELF invalide.');
                       return;
                     }
                     setInitBytes(buf);
+                    setInitNopEntries(result.nopEntries);
                     setInitKeyEntries(result.keyEntries);
                     setInitValueEntries(result.entries);
-                    setInitMode(result.keyEntries.length > 0 ? 'neutralize' : 'replace');
+                    setInitMode(result.nopEntries.some((n) => n.enabled) ? 'nop' : 'replace');
                     notify(
-                      `${file.name} analysé (${result.keyEntries.length} clé(s) libinit · ${result.entries.length} valeur(s) autonome(s)${
-                        result.refAnalysis === 'arm64' ? ' · réf. ARM64 vérifiées' : ''
+                      `${file.name} analysé (${result.nopEntries.length} site(s) BL→NOP · ${result.entries.length} valeur(s) · ${result.keyEntries.length} clé(s)${
+                        result.refAnalysis === 'arm64' ? ' · ARM64 ELF64' : ''
                       }).`
                     );
                   } catch (err) {
@@ -797,13 +822,15 @@ export function App() {
                 onToggleInitEntry={(id) => {
                   const updater = (prev: InitPatchEntry[]) =>
                     prev.map((e) => (e.id === id ? { ...e, enabled: !e.enabled } : e));
-                  if (id.startsWith('key:')) setInitKeyEntries(updater);
+                  if (id.startsWith('nop:')) setInitNopEntries(updater);
+                  else if (id.startsWith('key:')) setInitKeyEntries(updater);
                   else setInitValueEntries(updater);
                 }}
                 onUpdateInitEntryValue={(id, value) => {
                   const updater = (prev: InitPatchEntry[]) =>
                     prev.map((e) => (e.id === id ? { ...e, newValue: value } : e));
-                  if (id.startsWith('key:')) setInitKeyEntries(updater);
+                  if (id.startsWith('nop:')) setInitNopEntries(updater);
+                  else if (id.startsWith('key:')) setInitKeyEntries(updater);
                   else setInitValueEntries(updater);
                 }}
                 onDownloadPatchedInit={() => {
@@ -813,7 +840,8 @@ export function App() {
                     const activeList = selectActiveInitEntries(
                       initMode,
                       initKeyEntries,
-                      initValueEntries
+                      initValueEntries,
+                      initNopEntries
                     );
                     const res = patchInitBinary(initBytes, activeList);
                     const outName = initScan?.fileName || 'init';

@@ -36,6 +36,7 @@ interface DiffOutputViewProps {
   lastSuccess: TrialRecord | null;
   initMode: InitPatchMode;
   initScan: InitScanResult | null;
+  initNopEntries: InitPatchEntry[];
   initKeyEntries: InitPatchEntry[];
   initValueEntries: InitPatchEntry[];
   initError: string | null;
@@ -65,6 +66,7 @@ export function DiffOutputView({
   lastSuccess,
   initMode,
   initScan,
+  initNopEntries,
   initKeyEntries,
   initValueEntries,
   initError,
@@ -104,8 +106,9 @@ export function DiffOutputView({
   );
 
   const activeInitCount = useMemo(
-    () => selectActiveInitEntries(initMode, initKeyEntries, initValueEntries).length,
-    [initMode, initKeyEntries, initValueEntries]
+    () =>
+      selectActiveInitEntries(initMode, initKeyEntries, initValueEntries, initNopEntries).length,
+    [initMode, initKeyEntries, initValueEntries, initNopEntries]
   );
 
   const firstChangedPart = availablePartitions.find(
@@ -207,6 +210,7 @@ export function DiffOutputView({
         isDesktop={isDesktop}
         initMode={initMode}
         initScan={initScan}
+        initNopEntries={initNopEntries}
         initKeyEntries={initKeyEntries}
         initValueEntries={initValueEntries}
         initError={initError}

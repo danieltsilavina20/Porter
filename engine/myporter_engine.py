@@ -965,6 +965,171 @@ def _count_arm64_refs(blob: bytes, loads: List[Tuple[int, int, int, int]], vaddr
     return counts
 
 
+_ARM64_NOP_INSN = 0xD503201F
+_ARM64_NOP_BYTES = b"\x1f\x20\x03\xd5"
+
+
+def _is_arm64_bl(insn: int) -> bool:
+    return (insn & 0xFC000000) == 0x94000000
+
+
+def _is_arm64_branch_or_ret(insn: int) -> bool:
+    if (insn & 0xFC000000) == 0x14000000:  # B imm26
+        return True
+    if (insn & 0x7E000000) == 0x34000000:  # CBZ/CBNZ (32/64-bit)
+        return True
+    if (insn & 0x7E000000) == 0x36000000:  # TBZ/TBNZ (32/64-bit)
+        return True
+    if (insn & 0xFF000010) == 0x54000000:  # B.cond
+        return True
+    if (insn & 0xFFFFFC1F) in (0xD65F0000, 0xD61F0000):  # RET / BR
+        return True
+    return False
+
+
+def _is_arm64_x0_used_after_call(blob: bytes, seg_end: int, next_off: int) -> bool:
+    import struct
+    for k in range(2):
+        off = next_off + k * 4
+        if off + 4 > seg_end:
+            break
+        nxt = struct.unpack_from("<I", blob, off)[0]
+        if nxt == _ARM64_NOP_INSN:
+            continue
+        if (nxt & 0x7E000000) == 0x34000000 and (nxt & 0x1F) == 0:
+            return True
+        if (nxt & 0x7E000000) == 0x36000000 and (nxt & 0x1F) == 0:
+            return True
+        if (nxt & 0x3B000000) == 0x39000000 and ((nxt >> 5) & 0x1F) == 0:
+            return True
+        if (nxt & 0xFFE0FFE0) == 0xAA0003E0 and ((nxt >> 16) & 0x1F) == 0:
+            return True
+        if (nxt & 0x9F000000) == 0x90000000 and (nxt & 0x1F) == 0:
+            return False
+        if _is_arm64_branch_or_ret(nxt):
+            return False
+    return False
+
+
+def _find_arm64_nop_candidates(
+    blob: bytes,
+    loads: List[Tuple[int, int, int, int]],
+    vaddr_to_label: Dict[int, str],
+) -> List[Dict]:
+    import struct
+    if not vaddr_to_label:
+        return []
+    target_pages = {(va >> 12) << 12 for va in vaddr_to_label}
+    results: List[Dict] = []
+    seen_bl_offsets = set()
+
+    for p_offset, p_vaddr, p_filesz, p_flags in loads:
+        if not (p_flags & 1):  # PF_X
+            continue
+        seg_end = p_offset + p_filesz
+        reg_page: List[Optional[int]] = [None] * 32
+
+        def _inspect_load(load_off: int, rd: int, target_va: int) -> None:
+            label = vaddr_to_label.get(target_va)
+            if not label or rd > 15:
+                return
+            tracked_reg = rd
+            saw_intervening_call = False
+            max_look = min(seg_end - 4, load_off + 12 * 4)
+            for scan_off in range(load_off + 4, max_look + 1, 4):
+                cur = struct.unpack_from("<I", blob, scan_off)[0]
+                if (cur & 0xFFE0FFE0) == 0xAA0003E0:  # MOV Xd, Xm
+                    dst = cur & 0x1F
+                    src = (cur >> 16) & 0x1F
+                    if src == tracked_reg and dst <= 7:
+                        tracked_reg = dst
+                        continue
+                    if dst == tracked_reg:
+                        break
+                if _is_arm64_bl(cur):
+                    if scan_off in seen_bl_offsets:
+                        break
+                    imm26 = cur & 0x03FFFFFF
+                    if imm26 & (1 << 25):
+                        imm26 -= 1 << 26
+                    pc = p_vaddr + (scan_off - p_offset)
+                    callee_va = pc + (imm26 << 2)
+                    x0_used = _is_arm64_x0_used_after_call(blob, seg_end, scan_off + 4)
+                    in_arg_reg = tracked_reg <= 3
+                    is_safe = in_arg_reg and not saw_intervening_call and not x0_used
+                    if is_safe:
+                        reason = f"Appel direct (X{tracked_reg} ← « {label} »), retour X0 ignoré."
+                    elif x0_used:
+                        reason = "Retour X0 lu juste après l’appel (constructeur C++ possible) — décoché par sécurité."
+                    elif saw_intervening_call:
+                        reason = "Un autre appel précède ce BL — décoché par sécurité."
+                    else:
+                        reason = f"Registre X{tracked_reg} non standard — décoché par sécurité."
+                    seen_bl_offsets.add(scan_off)
+                    results.append({
+                        "id": f"nop:{scan_off:x}",
+                        "kind": "arm64_nop",
+                        "category": "arm64_nop",
+                        "oldValue": f"BL 0x{callee_va:x}",
+                        "newValue": "NOP (1f2003d5)",
+                        "maxBytes": 4,
+                        "offsets": [scan_off],
+                        "occurrences": 1,
+                        "blOffset": scan_off,
+                        "blTargetVa": f"0x{callee_va:x}",
+                        "expectedHex": struct.pack("<I", cur).hex(),
+                        "argReg": f"X{tracked_reg}",
+                        "targetString": label,
+                        "refRisk": "safe" if is_safe else "caution",
+                        "enabled": is_safe,
+                        "safetyReason": reason,
+                        "note": reason,
+                    })
+                    break
+                if _is_arm64_branch_or_ret(cur):
+                    break
+                if (cur & 0x9F000000) == 0x90000000 and (cur & 0x1F) == tracked_reg:
+                    break
+                if (cur & 0xFFFFFC1F) == 0xD63F0000:  # BLR
+                    saw_intervening_call = True
+
+        for off in range(p_offset, seg_end - 3, 4):
+            insn = struct.unpack_from("<I", blob, off)[0]
+            pc = p_vaddr + (off - p_offset)
+            if (insn & 0x9F000000) == 0x90000000:  # ADRP
+                rd = insn & 0x1F
+                immlo = (insn >> 29) & 0x3
+                immhi = (insn >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                page = ((pc >> 12) << 12) + (imm << 12)
+                reg_page[rd] = page if page in target_pages else None
+            elif (insn & 0xFFC00000) == 0x91000000:  # ADD imm
+                rn = (insn >> 5) & 0x1F
+                rd = insn & 0x1F
+                bp = reg_page[rn]
+                if bp is not None:
+                    va = bp + ((insn >> 10) & 0xFFF)
+                    if va in vaddr_to_label:
+                        _inspect_load(off, rd, va)
+                if rd != rn:
+                    reg_page[rd] = None
+            elif (insn & 0x9F000000) == 0x10000000:  # ADR
+                rd = insn & 0x1F
+                immlo = (insn >> 29) & 0x3
+                immhi = (insn >> 5) & 0x7FFFF
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                va = pc + imm
+                if va in vaddr_to_label:
+                    _inspect_load(off, rd, va)
+                reg_page[rd] = None
+
+    return results
+
+
 def _file_off_to_vaddr(loads: List[Tuple[int, int, int, int]], file_off: int) -> Optional[int]:
     for p_offset, p_vaddr, p_filesz, _flags in loads:
         if p_offset <= file_off < p_offset + p_filesz:
@@ -1182,6 +1347,15 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
                 item["refRisk"] = "caution" if is_bare else "safe"
             slots.append(item)
 
+        if is_arm64:
+            model_vaddr_map: Dict[int, str] = {}
+            allowed_models = {m.decode("ascii", errors="ignore").lower() for m in _INIT_SLOT_MODELS}
+            for item, vaddrs in raw_slots:
+                if item.get("category") == "value_replace" and str(item.get("oldValue", "")).lower() in allowed_models:
+                    for va in vaddrs:
+                        model_vaddr_map[va] = str(item["oldValue"])
+            slots.extend(_find_arm64_nop_candidates(blob, loads, model_vaddr_map))
+
         has_model_or_miui = any(
             s in found
             for s in ("Mi 9T Pro", "Mi 9T", "Redmi K20 Pro", "Redmi K20", "Mi Note 10", "Mi Note 10 Pro")
@@ -1265,7 +1439,38 @@ def patch_init_binary(
     applied_entries = 0
     replaced_occurrences = 0
 
+    import struct
+    is_arm64_patch, patch_loads = _parse_elf64_loads(orig_bytes)
+
     for item in replacements:
+        if item.get("kind") == "arm64_nop":
+            bl_off = item.get("blOffset")
+            if not isinstance(bl_off, int) or bl_off < _ELF_HEADER_MIN_GUARD or bl_off % 4 != 0 or bl_off + 4 > len(buf):
+                raise ValueError(f"Offset BL ARM64 invalide ({bl_off}) — patch annulé.")
+            in_exec = any(
+                (p_flags & 1) and p_offset <= bl_off and bl_off + 4 <= p_offset + p_filesz
+                for p_offset, _p_vaddr, p_filesz, p_flags in patch_loads
+            )
+            if not is_arm64_patch or not in_exec:
+                raise ValueError(f"Offset 0x{bl_off:x} hors segment exécutable ARM64 — patch annulé.")
+            current_bytes = bytes(buf[bl_off : bl_off + 4])
+            current_insn = struct.unpack("<I", current_bytes)[0]
+            expected_hex = str(item.get("expectedHex") or "").strip().lower()
+            if expected_hex and current_bytes.hex() != expected_hex:
+                raise ValueError(
+                    f"Instruction modifiée à 0x{bl_off:x} (attendu {expected_hex}, lu {current_bytes.hex()}) — patch annulé."
+                )
+            if not _is_arm64_bl(current_insn):
+                raise ValueError(
+                    f"L'instruction à 0x{bl_off:x} ({current_bytes.hex()}) n'est pas un BL ARM64 valide — patch annulé."
+                )
+            buf[bl_off : bl_off + 4] = _ARM64_NOP_BYTES
+            if bytes(buf[bl_off : bl_off + 4]) != _ARM64_NOP_BYTES:
+                raise RuntimeError("Vérification NOP échouée — patch annulé.")
+            applied_entries += 1
+            replaced_occurrences += 1
+            continue
+
         old_val = str(item.get("oldValue") or "")
         new_val = str(item.get("newValue") or "")
         if not old_val or not new_val or old_val == new_val:
