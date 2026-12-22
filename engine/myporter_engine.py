@@ -1131,6 +1131,156 @@ def _find_arm64_nop_candidates(
     return results
 
 
+def _is_movz_w_imm(insn: int, imm16: int, hw: int = 0) -> bool:
+    return (insn & 0xFFE00000) == (0x52800000 | (hw << 21)) and ((insn >> 5) & 0xFFFF) == imm16
+
+
+def _is_movk_w_imm(insn: int, imm16: int, hw: int = 0) -> bool:
+    return (insn & 0xFFE00000) == (0x72800000 | (hw << 21)) and ((insn >> 5) & 0xFFFF) == imm16
+
+
+def _encode_movz_w(rd: int, imm16: int, hw: int = 0) -> int:
+    return (0x52800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 0x1F)) & 0xFFFFFFFF
+
+
+def _encode_movk_w(rd: int, imm16: int, hw: int = 0) -> int:
+    return (0x72800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 0x1F)) & 0xFFFFFFFF
+
+
+def _recompute_arm64_sso_edits(edits: List[Dict], new_codename: str) -> Optional[List[Dict]]:
+    import struct
+    raw = new_codename.encode("utf-8")
+    if len(raw) < 1 or len(raw) > 7 or "\x00" in new_codename or "\n" in new_codename or "\r" in new_codename:
+        return None
+    padded = raw + b"\x00" * (7 - len(raw))
+    imms = {
+        "len": len(raw) << 1,
+        "head_lo": padded[0] | (padded[1] << 8),
+        "head_hi": padded[2] | (padded[3] << 8),
+        "tail_lo": padded[3] | (padded[4] << 8),
+        "tail_hi": padded[5] | (padded[6] << 8),
+    }
+    out: List[Dict] = []
+    for ed in edits:
+        exp_hex = str(ed.get("expectedHex") or "").lower()
+        if len(exp_hex) != 8:
+            return None
+        orig_insn = struct.unpack("<I", bytes.fromhex(exp_hex))[0]
+        rd = orig_insn & 0x1F
+        role = str(ed.get("role") or "")
+        if role not in imms:
+            return None
+        new_insn = (
+            _encode_movk_w(rd, imms[role], 1)
+            if role in ("head_hi", "tail_hi")
+            else _encode_movz_w(rd, imms[role], 0)
+        )
+        out.append({**ed, "newHex": struct.pack("<I", new_insn).hex()})
+    return out
+
+
+def _find_arm64_movz_codename_candidates(
+    blob: bytes,
+    loads: List[Tuple[int, int, int, int]],
+) -> List[Dict]:
+    import struct
+    results: List[Dict] = []
+    claimed = set()
+    len_tag, head_lo, head_hi, tail_lo, tail_hi = 14, 0x6172, 0x6870, 0x6168, 0x6C65
+
+    for p_offset, _p_vaddr, p_filesz, p_flags in loads:
+        if not (p_flags & 1):  # PF_X
+            continue
+        seg_end = p_offset + p_filesz
+        for off in range(p_offset, seg_end - 7, 4):
+            if off in claimed:
+                continue
+            i0 = struct.unpack_from("<I", blob, off)[0]
+            if not _is_movz_w_imm(i0, head_lo, 0):
+                continue
+            rd = i0 & 0x1F
+            i1 = struct.unpack_from("<I", blob, off + 4)[0]
+            if not _is_movk_w_imm(i1, head_hi, 1) or (i1 & 0x1F) != rd:
+                continue
+
+            tail_off = -1
+            search_end = min(seg_end - 8, off + 96)
+            for t in range(off + 8, search_end + 1, 4):
+                ti0 = struct.unpack_from("<I", blob, t)[0]
+                if _is_arm64_branch_or_ret(ti0):
+                    break
+                if not _is_movz_w_imm(ti0, tail_lo, 0):
+                    continue
+                rt = ti0 & 0x1F
+                ti1 = struct.unpack_from("<I", blob, t + 4)[0]
+                if _is_movk_w_imm(ti1, tail_hi, 1) and (ti1 & 0x1F) == rt:
+                    tail_off = t
+                    break
+            if tail_off == -1:
+                continue
+
+            raw_edits: List[Dict] = []
+            len_start = max(p_offset, off - 24)
+            len_count = 0
+            for loff in range(len_start, off, 4):
+                lins = struct.unpack_from("<I", blob, loff)[0]
+                if _is_movz_w_imm(lins, len_tag, 0):
+                    hx = struct.pack("<I", lins).hex()
+                    raw_edits.append({"offset": loff, "expectedHex": hx, "newHex": hx, "role": "len"})
+                    claimed.add(loff)
+                    len_count += 1
+
+            for hoff, hins, hrole in ((off, i0, "head_lo"), (off + 4, i1, "head_hi")):
+                hx = struct.pack("<I", hins).hex()
+                raw_edits.append({"offset": hoff, "expectedHex": hx, "newHex": hx, "role": hrole})
+                claimed.add(hoff)
+
+            variant_copies = 1
+            for d in range(off + 8, tail_off - 4, 4):
+                d0 = struct.unpack_from("<I", blob, d)[0]
+                if not _is_movz_w_imm(d0, head_lo, 0):
+                    continue
+                drd = d0 & 0x1F
+                d1 = struct.unpack_from("<I", blob, d + 4)[0]
+                if _is_movk_w_imm(d1, head_hi, 1) and (d1 & 0x1F) == drd:
+                    for hoff, hins, hrole in ((d, d0, "head_lo"), (d + 4, d1, "head_hi")):
+                        hx = struct.pack("<I", hins).hex()
+                        raw_edits.append({"offset": hoff, "expectedHex": hx, "newHex": hx, "role": hrole})
+                        claimed.add(hoff)
+                    variant_copies += 1
+
+            ti0 = struct.unpack_from("<I", blob, tail_off)[0]
+            ti1 = struct.unpack_from("<I", blob, tail_off + 4)[0]
+            for toff, tins, trole in ((tail_off, ti0, "tail_lo"), (tail_off + 4, ti1, "tail_hi")):
+                hx = struct.pack("<I", tins).hex()
+                raw_edits.append({"offset": toff, "expectedHex": hx, "newHex": hx, "role": trole})
+                claimed.add(toff)
+
+            has_len = len_count > 0
+            reason = (
+                f"Code ARM64 MOVZ/MOVK (std::string SSO · {variant_copies} variante(s), {len(raw_edits)} instructions) — 0 clé SELinux modifiée."
+                if has_len
+                else "Séquence MOVZ/MOVK sans balise de longueur SSO (0x0e) détectée — décoché par sécurité."
+            )
+            results.append({
+                "id": f"sso:{off:x}",
+                "kind": "arm64_sso",
+                "category": "value_replace",
+                "oldValue": "raphael",
+                "newValue": "",
+                "maxBytes": 7,
+                "offsets": [e["offset"] for e in raw_edits],
+                "occurrences": variant_copies,
+                "enabled": has_len,
+                "refRisk": "safe" if has_len else "caution",
+                "safetyReason": reason,
+                "note": reason,
+                "insnEdits": raw_edits,
+            })
+
+    return results
+
+
 def _file_off_to_vaddr(loads: List[Tuple[int, int, int, int]], file_off: int) -> Optional[int]:
     for p_offset, p_vaddr, p_filesz, _flags in loads:
         if p_offset <= file_off < p_offset + p_filesz:
@@ -1356,6 +1506,7 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
                     for va in vaddrs:
                         model_vaddr_map[va] = str(item["oldValue"])
             slots.extend(_find_arm64_nop_candidates(blob, loads, model_vaddr_map))
+            slots.extend(_find_arm64_movz_codename_candidates(blob, loads))
 
         has_model_or_miui = any(
             s in found
@@ -1470,6 +1621,51 @@ def patch_init_binary(
                 raise RuntimeError("Vérification NOP échouée — patch annulé.")
             applied_entries += 1
             replaced_occurrences += 1
+            continue
+
+        if item.get("kind") == "arm64_sso":
+            if not is_arm64_patch:
+                raise ValueError("Binaire non ARM64 — patch MOVZ/MOVK annulé.")
+            raw_edits = item.get("insnEdits") or []
+            if not isinstance(raw_edits, list) or not raw_edits:
+                raise ValueError("Aucune instruction MOVZ/MOVK à patcher.")
+            new_val_sso = str(item.get("newValue") or "")
+            computed_edits = _recompute_arm64_sso_edits(raw_edits, new_val_sso) if new_val_sso else raw_edits
+            if not computed_edits:
+                raise ValueError(f"« {new_val_sso} » invalide ou > 7 octets pour ce bloc SSO ARM64.")
+            # Phase 1: verify every single instruction BEFORE writing any byte
+            for ed in computed_edits:
+                eoff = ed.get("offset")
+                if not isinstance(eoff, int) or eoff < _ELF_HEADER_MIN_GUARD or eoff % 4 != 0 or eoff + 4 > len(buf):
+                    raise ValueError(f"Offset MOVZ/MOVK invalide ({eoff}) — patch annulé.")
+                in_exec = any(
+                    (p_flags & 1) and p_offset <= eoff and eoff + 4 <= p_offset + p_filesz
+                    for p_offset, _p_vaddr, p_filesz, p_flags in patch_loads
+                )
+                if not in_exec:
+                    raise ValueError(f"Offset 0x{eoff:x} hors segment exécutable ARM64 — patch annulé.")
+                cur_bytes = bytes(buf[eoff : eoff + 4])
+                exp_hex = str(ed.get("expectedHex") or "").lower()
+                if cur_bytes.hex() != exp_hex:
+                    raise ValueError(
+                        f"Instruction modifiée à 0x{eoff:x} (attendu {exp_hex}, lu {cur_bytes.hex()}) — patch annulé."
+                    )
+                new_hex = str(ed.get("newHex") or "").lower()
+                if len(new_hex) != 8:
+                    raise ValueError(f"Nouvelle instruction invalide à 0x{eoff:x}.")
+                cur_insn = struct.unpack("<I", cur_bytes)[0]
+                new_insn = struct.unpack("<I", bytes.fromhex(new_hex))[0]
+                if (new_insn & 0x5F800000) != 0x52800000 or (new_insn & 0x1F) != (cur_insn & 0x1F):
+                    raise ValueError(f"Encodage MOVZ/MOVK invalide à 0x{eoff:x} — patch annulé.")
+            # Phase 2: write & post-verify
+            for ed in computed_edits:
+                eoff = ed["offset"]
+                new_b = bytes.fromhex(str(ed["newHex"]).lower())
+                buf[eoff : eoff + 4] = new_b
+                if bytes(buf[eoff : eoff + 4]) != new_b:
+                    raise RuntimeError(f"Vérification d'écriture MOVZ/MOVK échouée à 0x{eoff:x}.")
+                replaced_occurrences += 1
+            applied_entries += 1
             continue
 
         old_val = str(item.get("oldValue") or "")

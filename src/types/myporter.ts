@@ -62,6 +62,13 @@ export type InitPatchMode = 'nop' | 'replace' | 'neutralize';
 
 export type InitPatchCategory = 'arm64_nop' | 'model_brand' | 'other_identity' | 'value_replace';
 
+export interface Arm64InsnEdit {
+  offset: number;
+  expectedHex: string;
+  newHex: string;
+  role: 'len' | 'head_lo' | 'head_hi' | 'tail_lo' | 'tail_hi';
+}
+
 export interface InitPatchEntry {
   id: string;
   oldValue: string;
@@ -74,13 +81,14 @@ export interface InitPatchEntry {
   category?: InitPatchCategory;
   refCount?: number;
   refRisk?: 'safe' | 'caution' | 'high';
-  kind?: 'string' | 'arm64_nop';
+  kind?: 'string' | 'arm64_nop' | 'arm64_sso';
   blOffset?: number;
   blTargetVa?: string;
   expectedHex?: string;
   argReg?: string;
   targetString?: string;
   safetyReason?: string;
+  insnEdits?: Arm64InsnEdit[];
 }
 
 export interface InitScanResult {
@@ -216,9 +224,10 @@ export interface DesktopBridge {
         replacements: Array<{
           oldValue: string;
           newValue: string;
-          kind?: 'string' | 'arm64_nop';
+          kind?: 'string' | 'arm64_nop' | 'arm64_sso';
           blOffset?: number;
           expectedHex?: string;
+          insnEdits?: Arm64InsnEdit[];
         }>;
       };
     },

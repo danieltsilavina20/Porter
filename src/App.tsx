@@ -39,6 +39,7 @@ import {
 import {
   hydrateInitSlotSuggestions,
   patchInitBinary,
+  recomputeArm64SsoEdits,
   scanInitBinary,
   selectActiveInitEntries,
 } from './engine/initPatcher';
@@ -431,7 +432,14 @@ export function App() {
                 blOffset: e.blOffset ?? e.offsets[0],
                 expectedHex: e.expectedHex,
               }
-            : { oldValue: e.oldValue, newValue: e.newValue }
+            : e.kind === 'arm64_sso'
+              ? {
+                  oldValue: e.oldValue,
+                  newValue: e.newValue,
+                  kind: 'arm64_sso' as const,
+                  insnEdits: e.insnEdits,
+                }
+              : { oldValue: e.oldValue, newValue: e.newValue }
         );
         const res = await window.myporterDesktop.applyBuildProp(
           target.path,
@@ -810,8 +818,11 @@ export function App() {
                     setInitKeyEntries(result.keyEntries);
                     setInitValueEntries(result.entries);
                     setInitMode(result.nopEntries.some((n) => n.enabled) ? 'nop' : 'replace');
+                    const ssoCount = result.entries.filter((e) => e.kind === 'arm64_sso').length;
                     notify(
-                      `${file.name} analysé (${result.nopEntries.length} site(s) BL→NOP · ${result.entries.length} valeur(s) · ${result.keyEntries.length} clé(s)${
+                      `${file.name} analysé (${result.nopEntries.length} site(s) BL→NOP · ${result.entries.length} valeur(s)${
+                        ssoCount > 0 ? ` dont ${ssoCount} MOVZ/MOVK` : ''
+                      } · ${result.keyEntries.length} clé(s)${
                         result.refAnalysis === 'arm64' ? ' · ARM64 ELF64' : ''
                       }).`
                     );
@@ -828,7 +839,18 @@ export function App() {
                 }}
                 onUpdateInitEntryValue={(id, value) => {
                   const updater = (prev: InitPatchEntry[]) =>
-                    prev.map((e) => (e.id === id ? { ...e, newValue: value } : e));
+                    prev.map((e) => {
+                      if (e.id !== id) return e;
+                      if (e.kind === 'arm64_sso' && e.insnEdits) {
+                        const recomputed = recomputeArm64SsoEdits(e.insnEdits, value);
+                        return {
+                          ...e,
+                          newValue: value,
+                          insnEdits: recomputed ?? e.insnEdits,
+                        };
+                      }
+                      return { ...e, newValue: value };
+                    });
                   if (id.startsWith('nop:')) setInitNopEntries(updater);
                   else if (id.startsWith('key:')) setInitKeyEntries(updater);
                   else setInitValueEntries(updater);

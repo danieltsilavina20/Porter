@@ -72,6 +72,7 @@ export function InitPatchCard({
   const modelBrandKeys = initKeyEntries.filter((e) => e.category !== 'other_identity');
   const otherKeys = initKeyEntries.filter((e) => e.category === 'other_identity');
   const safeNopCount = initNopEntries.filter((e) => e.refRisk === 'safe').length;
+  const ssoCount = initValueEntries.filter((e) => e.kind === 'arm64_sso').length;
 
   const hasOverLimit =
     initMode !== 'nop' &&
@@ -95,12 +96,24 @@ export function InitPatchCard({
     const usedBytes = byteLengthUtf8(entry.newValue);
     const overLimit = usedBytes > entry.maxBytes;
     const isKey = initMode === 'neutralize';
+    const isSso = entry.kind === 'arm64_sso';
+    const isSafeSso = entry.refRisk === 'safe';
+    const ssoOffsetHex =
+      isSso && entry.offsets[0] !== undefined
+        ? `0x${entry.offsets[0].toString(16)}`
+        : null;
     return (
       <div
         key={entry.id}
-        className="px-4 py-3 flex flex-col lg:flex-row lg:items-center gap-3 text-[13px]"
+        className={`px-4 py-3 flex flex-col lg:flex-row gap-3 text-[13px] ${
+          isSso ? 'lg:items-start' : 'lg:items-center'
+        }`}
       >
-        <label className="inline-flex items-center gap-2.5 lg:w-72 shrink-0 cursor-pointer">
+        <label
+          className={`inline-flex items-center gap-2.5 lg:w-72 shrink-0 cursor-pointer ${
+            isSso ? 'lg:pt-1.5' : ''
+          }`}
+        >
           <input
             type="checkbox"
             checked={entry.enabled}
@@ -108,45 +121,61 @@ export function InitPatchCard({
             className="rounded border-[#D1D5DB] text-[#2563EB]"
           />
           <span className="font-mono text-[#991B1B] bg-[#FEF2F2] px-2 py-0.5 rounded text-[11.5px] break-all">
-            {entry.oldValue}
+            {isSso ? `MOVZ ${entry.oldValue}` : entry.oldValue}
           </span>
-          <span className="text-[11px] text-[#9CA3AF] tabular-nums shrink-0">
-            ×{entry.occurrences}
+          <span className="text-[11px] text-[#9CA3AF] tabular-nums shrink-0 font-mono">
+            {ssoOffsetHex ? `${ssoOffsetHex} · ×${entry.occurrences}` : `×${entry.occurrences}`}
           </span>
         </label>
 
-        <div className="flex-1 flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
-          <span className="hidden sm:inline text-[#9CA3AF]">→</span>
-          {isKey ? (
-            <span className="font-mono text-[11.5px] text-[#166534] bg-[#F0FDF4] px-2 py-0.5 rounded break-all shrink-0">
-              {entry.newValue}
-            </span>
-          ) : (
-            <input
-              type="text"
-              value={entry.newValue}
-              onChange={(e) => onUpdateEntryValue(entry.id, e.target.value)}
-              disabled={!entry.enabled}
-              placeholder={`Max ${entry.maxBytes} octets`}
-              className={`w-full sm:w-52 rounded-lg border px-2.5 py-1.5 font-mono text-[12.5px] disabled:bg-[#F9FAFB] disabled:text-[#9CA3AF] ${
-                overLimit
-                  ? 'border-[#DC2626] bg-[#FEF2F2] text-[#991B1B]'
-                  : 'border-[#D1D5DB] bg-white text-[#111827]'
+        <div className="flex-1 flex flex-col gap-1 min-w-0">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
+            <span className="hidden sm:inline text-[#9CA3AF]">→</span>
+            {isKey ? (
+              <span className="font-mono text-[11.5px] text-[#166534] bg-[#F0FDF4] px-2 py-0.5 rounded break-all shrink-0">
+                {entry.newValue}
+              </span>
+            ) : (
+              <input
+                type="text"
+                value={entry.newValue}
+                onChange={(e) => onUpdateEntryValue(entry.id, e.target.value)}
+                disabled={!entry.enabled}
+                placeholder={`Max ${entry.maxBytes} octets`}
+                className={`w-full sm:w-52 rounded-lg border px-2.5 py-1.5 font-mono text-[12.5px] disabled:bg-[#F9FAFB] disabled:text-[#9CA3AF] ${
+                  overLimit
+                    ? 'border-[#DC2626] bg-[#FEF2F2] text-[#991B1B]'
+                    : 'border-[#D1D5DB] bg-white text-[#111827]'
+                }`}
+              />
+            )}
+            <span
+              className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                overLimit ? 'text-[#DC2626] font-semibold' : 'text-[#6B7280]'
               }`}
-            />
-          )}
-          <span
-            className={`font-mono text-[11px] tabular-nums shrink-0 ${
-              overLimit ? 'text-[#DC2626] font-semibold' : 'text-[#6B7280]'
-            }`}
-          >
-            {usedBytes}/{entry.maxBytes} o
-          </span>
-          <RefBadge entry={entry} />
-          {entry.note && (
-            <span className="text-[12px] text-[#6B7280] leading-snug">
-              {entry.note}
+            >
+              {usedBytes}/{entry.maxBytes} o
             </span>
+            {!isSso && <RefBadge entry={entry} />}
+            {!isSso && entry.note && (
+              <span className="text-[12px] text-[#6B7280] leading-snug">
+                {entry.note}
+              </span>
+            )}
+            {isSso && entry.insnEdits && (
+              <span className="font-mono text-[11px] text-[#6B7280] tabular-nums shrink-0">
+                · {entry.insnEdits.length} instr.
+              </span>
+            )}
+          </div>
+          {isSso && (entry.safetyReason || entry.note) && (
+            <div
+              className={`text-[12px] leading-snug sm:pl-5 ${
+                isSafeSso ? 'text-[#15803D]' : 'text-[#B45309]'
+              }`}
+            >
+              {entry.safetyReason ?? entry.note}
+            </div>
           )}
         </div>
       </div>
@@ -259,7 +288,7 @@ export function InitPatchCard({
                 : 'text-[#6B7280] hover:text-[#111827]'
             }`}
           >
-            Valeurs seules (≤ 9 o)
+            Valeurs seules{ssoCount > 0 ? ' (modèle + SSO)' : ' (≤ 9 o)'}
           </button>
           <button
             type="button"
@@ -278,6 +307,12 @@ export function InitPatchCard({
       {initMode === 'nop' && (isDesktopProjectWithInit || hasInitBytes) && (
         <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-[12.5px] text-[#1E40AF]">
           Remplace uniquement l’instruction <span className="font-mono">BL</span> qui charge le modèle codé en dur par <span className="font-mono">NOP (1f2003d5)</span> : <strong>0 clé inventée</strong> (SELinux <span className="font-mono">property_contexts</span> intact), aucune troncature (<span className="font-mono">build.prop</span> gagne avec le nom complet). Conservez <span className="font-mono">init.bak</span> et testez le 1er démarrage avec DSU Sideloader.
+        </div>
+      )}
+
+      {initMode === 'replace' && ssoCount > 0 && (isDesktopProjectWithInit || hasInitBytes) && (
+        <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-[12.5px] text-[#1E40AF]">
+          Met à jour en une passe les chaînes autonomes et le codename <span className="font-mono">libc++ std::string</span> inliné en ARM64 (<span className="font-mono">MOVZ/MOVK</span> + tag de longueur SSO <span className="font-mono">0x0e → 0x0c</span>) : <strong>0 clé propriété modifiée</strong>, empreinte fingerprint intacte. Conservez <span className="font-mono">init.bak</span> et testez le 1er démarrage avec DSU Sideloader.
         </div>
       )}
 
@@ -317,7 +352,7 @@ export function InitPatchCard({
           {initMode === 'nop' ? (
             initNopEntries.length === 0 ? (
               <div className="px-4 py-5 text-[12.5px] text-[#6B7280]">
-                Aucun appel direct <span className="font-mono">BL</span> ARM64 vers le modèle n’a été détecté dans ce binaire (la chaîne peut être rangée dans un tableau de données <span className="font-mono">.data</span>). Utilisez l’onglet <strong>Valeurs seules (≤ 9 o)</strong> : aucune clé modifiée.
+                Aucun appel direct <span className="font-mono">BL</span> ARM64 vers le modèle n’a été détecté dans ce binaire (la chaîne peut être rangée dans un tableau de données <span className="font-mono">.data</span>). Utilisez l’onglet <strong>Valeurs seules{ssoCount > 0 ? ' (modèle + SSO)' : ' (≤ 9 o)'}</strong> : aucune clé modifiée.
               </div>
             ) : (
               <div className="divide-y divide-[#F0F1F3]">

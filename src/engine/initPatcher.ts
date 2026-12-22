@@ -1,4 +1,5 @@
 import {
+  Arm64InsnEdit,
   DeviceProfile,
   InitPatchCategory,
   InitPatchEntry,
@@ -598,6 +599,208 @@ function findArm64NopCandidates(
   return results;
 }
 
+function encodeMovzW(rd: number, imm16: number, hw = 0): number {
+  return (0x52800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 0x1f)) >>> 0;
+}
+
+function encodeMovkW(rd: number, imm16: number, hw = 0): number {
+  return (0x72800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 0x1f)) >>> 0;
+}
+
+function isMovzWImm(insn: number, imm16: number, hw = 0): boolean {
+  return (
+    ((insn & 0xffe00000) >>> 0) === ((0x52800000 | (hw << 21)) >>> 0) &&
+    ((insn >>> 5) & 0xffff) === imm16
+  );
+}
+
+function isMovkWImm(insn: number, imm16: number, hw = 0): boolean {
+  return (
+    ((insn & 0xffe00000) >>> 0) === ((0x72800000 | (hw << 21)) >>> 0) &&
+    ((insn >>> 5) & 0xffff) === imm16
+  );
+}
+
+function computeArm64SsoRoleImms(newCodename: string): Record<Arm64InsnEdit['role'], number> | null {
+  const raw = utf8Encoder.encode(newCodename);
+  if (raw.byteLength < 1 || raw.byteLength > 7 || newCodename.includes('\0') || /[\r\n]/.test(newCodename)) {
+    return null;
+  }
+  const padded = new Uint8Array(7);
+  padded.set(raw, 0);
+  return {
+    len: raw.byteLength << 1, // libc++ short-string SSO tag
+    head_lo: padded[0] | (padded[1] << 8),
+    head_hi: padded[2] | (padded[3] << 8),
+    tail_lo: padded[3] | (padded[4] << 8),
+    tail_hi: padded[5] | (padded[6] << 8),
+  };
+}
+
+export function recomputeArm64SsoEdits(
+  edits: Arm64InsnEdit[],
+  newCodename: string
+): Arm64InsnEdit[] | null {
+  const imms = computeArm64SsoRoleImms(newCodename);
+  if (!imms) return null;
+  return edits.map((ed) => {
+    const expBytes = ed.expectedHex.match(/.{2}/g);
+    if (!expBytes || expBytes.length !== 4) return ed;
+    const origInsn =
+      (parseInt(expBytes[0], 16) |
+        (parseInt(expBytes[1], 16) << 8) |
+        (parseInt(expBytes[2], 16) << 16) |
+        (parseInt(expBytes[3], 16) << 24)) >>>
+      0;
+    const rd = origInsn & 0x1f;
+    const imm = imms[ed.role];
+    const nextInsn =
+      ed.role === 'head_hi' || ed.role === 'tail_hi'
+        ? encodeMovkW(rd, imm, 1)
+        : encodeMovzW(rd, imm, 0);
+    return {
+      ...ed,
+      newHex: uint32ToLeHex(nextInsn),
+    };
+  });
+}
+
+function findArm64MovzCodenameCandidates(
+  bytes: Uint8Array,
+  loads: PtLoadSegment[],
+  targetCodename: string
+): InitPatchEntry[] {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const results: InitPatchEntry[] = [];
+  const claimedOffsets = new Set<number>();
+
+  // Known 7-byte libc++ SSO overlapping MOVZ/MOVK signature for "raphael":
+  //   lenTag = 0x000e (7 << 1)
+  //   head   = "raph" -> MOVZ #0x6172 + MOVK #0x6870, lsl #16
+  //   tail   = "hael" -> MOVZ #0x6168 + MOVK #0x6c65, lsl #16  (overlaps byte 3 'h')
+  const LEN_TAG = 7 << 1;
+  const HEAD_LO = 0x6172; // "ra"
+  const HEAD_HI = 0x6870; // "ph"
+  const TAIL_LO = 0x6168; // "ha"
+  const TAIL_HI = 0x6c65; // "el"
+
+  for (const seg of loads) {
+    if ((seg.flags & PF_X) === 0) continue;
+    const segEnd = seg.offset + seg.filesz;
+
+    for (let off = seg.offset; off + 8 <= segEnd; off += 4) {
+      if (claimedOffsets.has(off)) continue;
+      const i0 = dv.getUint32(off, true);
+      if (!isMovzWImm(i0, HEAD_LO, 0)) continue;
+      const rd = i0 & 0x1f;
+      const i1 = dv.getUint32(off + 4, true);
+      if (!isMovkWImm(i1, HEAD_HI, 1) || (i1 & 0x1f) !== rd) continue;
+
+      // Search nearby for overlapping tail ("hael")
+      let tailOff = -1;
+      const searchEnd = Math.min(segEnd - 8, off + 96);
+      for (let t = off + 8; t <= searchEnd; t += 4) {
+        const ti0 = dv.getUint32(t, true);
+        if (isArm64BranchOrRet(ti0)) break;
+        if (!isMovzWImm(ti0, TAIL_LO, 0)) continue;
+        const rt = ti0 & 0x1f;
+        const ti1 = dv.getUint32(t + 4, true);
+        if (isMovkWImm(ti1, TAIL_HI, 1) && (ti1 & 0x1f) === rt) {
+          tailOff = t;
+          break;
+        }
+      }
+      if (tailOff === -1) continue;
+
+      const rawEdits: Arm64InsnEdit[] = [];
+
+      // Collect preceding libc++ SSO length tag MOVZ Wl, #0x000e (within 24 bytes before head)
+      const lenStart = Math.max(seg.offset, off - 24);
+      let lenCount = 0;
+      for (let loff = lenStart; loff < off; loff += 4) {
+        const lins = dv.getUint32(loff, true);
+        if (isMovzWImm(lins, LEN_TAG, 0)) {
+          rawEdits.push({
+            offset: loff,
+            expectedHex: uint32ToLeHex(lins),
+            newHex: uint32ToLeHex(lins),
+            role: 'len',
+          });
+          claimedOffsets.add(loff);
+          lenCount += 1;
+        }
+      }
+
+      // Primary head ("raph")
+      rawEdits.push(
+        { offset: off, expectedHex: uint32ToLeHex(i0), newHex: uint32ToLeHex(i0), role: 'head_lo' },
+        { offset: off + 4, expectedHex: uint32ToLeHex(i1), newHex: uint32ToLeHex(i1), role: 'head_hi' }
+      );
+      claimedOffsets.add(off);
+      claimedOffsets.add(off + 4);
+
+      // Duplicate heads inside the same struct init (e.g., W24 copy for INDIA variant)
+      let variantCopies = 1;
+      for (let d = off + 8; d + 4 < tailOff; d += 4) {
+        const d0 = dv.getUint32(d, true);
+        if (!isMovzWImm(d0, HEAD_LO, 0)) continue;
+        const drd = d0 & 0x1f;
+        const d1 = dv.getUint32(d + 4, true);
+        if (isMovkWImm(d1, HEAD_HI, 1) && (d1 & 0x1f) === drd) {
+          rawEdits.push(
+            { offset: d, expectedHex: uint32ToLeHex(d0), newHex: uint32ToLeHex(d0), role: 'head_lo' },
+            { offset: d + 4, expectedHex: uint32ToLeHex(d1), newHex: uint32ToLeHex(d1), role: 'head_hi' }
+          );
+          claimedOffsets.add(d);
+          claimedOffsets.add(d + 4);
+          variantCopies += 1;
+        }
+      }
+
+      // Tail ("hael")
+      const ti0 = dv.getUint32(tailOff, true);
+      const ti1 = dv.getUint32(tailOff + 4, true);
+      rawEdits.push(
+        { offset: tailOff, expectedHex: uint32ToLeHex(ti0), newHex: uint32ToLeHex(ti0), role: 'tail_lo' },
+        { offset: tailOff + 4, expectedHex: uint32ToLeHex(ti1), newHex: uint32ToLeHex(ti1), role: 'tail_hi' }
+      );
+      claimedOffsets.add(tailOff);
+      claimedOffsets.add(tailOff + 4);
+
+      const safeTarget =
+        targetCodename &&
+        targetCodename.toLowerCase() !== 'raphael' &&
+        byteLengthUtf8(targetCodename) <= 7
+          ? targetCodename
+          : '';
+      const computedEdits = safeTarget ? recomputeArm64SsoEdits(rawEdits, safeTarget) : rawEdits;
+      const hasLenTag = lenCount > 0;
+      const isSafe = Boolean(safeTarget) && hasLenTag;
+      const reason = hasLenTag
+        ? `Code ARM64 MOVZ/MOVK (std::string SSO · ${variantCopies} variante(s), ${rawEdits.length} instructions, len 7→${safeTarget ? byteLengthUtf8(safeTarget) : '?'}) — 0 clé SELinux modifiée.`
+        : `Séquence MOVZ/MOVK sans balise de longueur SSO (0x0e) détectée — décoché par sécurité.`;
+
+      results.push({
+        id: `sso:${off.toString(16)}`,
+        kind: 'arm64_sso',
+        category: 'value_replace',
+        oldValue: 'raphael',
+        newValue: safeTarget,
+        maxBytes: 7,
+        offsets: rawEdits.map((e) => e.offset),
+        occurrences: variantCopies,
+        enabled: isSafe,
+        refRisk: hasLenTag ? 'safe' : 'caution',
+        safetyReason: reason,
+        note: reason,
+        insnEdits: computedEdits ?? rawEdits,
+      });
+    }
+  }
+
+  return results;
+}
+
 function bytesEqualAt(haystack: Uint8Array, offset: number, needle: Uint8Array): boolean {
   if (offset < 0 || offset + needle.byteLength > haystack.byteLength) return false;
   for (let i = 0; i < needle.byteLength; i++) {
@@ -949,13 +1152,17 @@ export function scanInitBinary(
     ? findArm64NopCandidates(bytes, elf.loads, nopTargetVaToLabel)
     : [];
 
+  const ssoEntries = canAnalyzeRefs
+    ? findArm64MovzCodenameCandidates(bytes, elf.loads, profile.codename)
+    : [];
+
   return {
     isElf: true,
     isArm64Elf: elf.isElf64LE && elf.isArm64,
     refAnalysis,
     fileName,
     fileSize: bytes.byteLength,
-    entries,
+    entries: [...entries, ...ssoEntries],
     keyEntries,
     nopEntries,
     embeddedWarnings,
@@ -979,6 +1186,24 @@ export function hydrateInitSlotSuggestions(
         category: 'arm64_nop',
         newValue: 'NOP (1f2003d5)',
         enabled: slot.refRisk === 'safe',
+        note: slot.safetyReason ?? slot.note,
+      };
+    }
+    if (slot.kind === 'arm64_sso' && slot.insnEdits && slot.insnEdits.length > 0) {
+      const safeTarget =
+        profile.codename &&
+        profile.codename.toLowerCase() !== slot.oldValue.toLowerCase() &&
+        byteLengthUtf8(profile.codename) <= slot.maxBytes
+          ? profile.codename
+          : '';
+      const recomputed = safeTarget ? recomputeArm64SsoEdits(slot.insnEdits, safeTarget) : null;
+      return {
+        ...slot,
+        kind: 'arm64_sso',
+        category: 'value_replace',
+        newValue: safeTarget,
+        insnEdits: recomputed ?? slot.insnEdits,
+        enabled: Boolean(safeTarget && recomputed && slot.refRisk === 'safe'),
         note: slot.safetyReason ?? slot.note,
       };
     }
@@ -1077,6 +1302,72 @@ export function patchInitBinary(
       continue;
     }
 
+    if (entry.kind === 'arm64_sso') {
+      if (!elf.isArm64) {
+        throw new Error('Binaire non ARM64 — patch MOVZ/MOVK annulé.');
+      }
+      const rawEdits = entry.insnEdits ?? [];
+      if (rawEdits.length === 0) {
+        throw new Error('Aucune instruction MOVZ/MOVK à patcher.');
+      }
+      const recomputed = entry.newValue ? recomputeArm64SsoEdits(rawEdits, entry.newValue) : rawEdits;
+      if (!recomputed) {
+        throw new Error(`« ${entry.newValue} » invalide ou > ${entry.maxBytes} octets pour ce bloc SSO ARM64.`);
+      }
+      const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+      // Phase 1: verify EVERY instruction BEFORE modifying ANY byte
+      for (const ed of recomputed) {
+        if (ed.offset < ELF_HEADER_MIN_GUARD || ed.offset % 4 !== 0 || ed.offset + 4 > out.byteLength) {
+          throw new Error(`Offset MOVZ/MOVK invalide (${ed.offset}) — patch annulé.`);
+        }
+        const inExecLoad = elf.loads.some(
+          (seg) => (seg.flags & PF_X) !== 0 && ed.offset >= seg.offset && ed.offset + 4 <= seg.offset + seg.filesz
+        );
+        if (!inExecLoad) {
+          throw new Error(`Offset 0x${ed.offset.toString(16)} hors segment exécutable ARM64 — patch annulé.`);
+        }
+        const currentInsn = dv.getUint32(ed.offset, true);
+        const currentHex = uint32ToLeHex(currentInsn);
+        if (currentHex !== ed.expectedHex.toLowerCase()) {
+          throw new Error(
+            `Instruction modifiée à 0x${ed.offset.toString(16)} (attendu ${ed.expectedHex}, lu ${currentHex}) — patch annulé.`
+          );
+        }
+        const expBytes = ed.newHex.match(/.{2}/g);
+        if (!expBytes || expBytes.length !== 4) {
+          throw new Error(`Nouvelle instruction invalide à 0x${ed.offset.toString(16)}.`);
+        }
+        const newInsn =
+          (parseInt(expBytes[0], 16) |
+            (parseInt(expBytes[1], 16) << 8) |
+            (parseInt(expBytes[2], 16) << 16) |
+            (parseInt(expBytes[3], 16) << 24)) >>>
+          0;
+        if (((newInsn & 0x5f800000) >>> 0) !== 0x52800000 || (newInsn & 0x1f) !== (currentInsn & 0x1f)) {
+          throw new Error(`Encodage MOVZ/MOVK invalide à 0x${ed.offset.toString(16)} — patch annulé.`);
+        }
+      }
+
+      // Phase 2: write & post-verify
+      for (const ed of recomputed) {
+        const expBytes = ed.newHex.match(/.{2}/g)!;
+        const newInsn =
+          (parseInt(expBytes[0], 16) |
+            (parseInt(expBytes[1], 16) << 8) |
+            (parseInt(expBytes[2], 16) << 16) |
+            (parseInt(expBytes[3], 16) << 24)) >>>
+          0;
+        dv.setUint32(ed.offset, newInsn, true);
+        if (uint32ToLeHex(dv.getUint32(ed.offset, true)) !== ed.newHex.toLowerCase()) {
+          throw new Error(`Vérification d’écriture MOVZ/MOVK échouée à 0x${ed.offset.toString(16)}.`);
+        }
+        replacedOccurrences += 1;
+      }
+      appliedEntries += 1;
+      continue;
+    }
+
     if (entry.category !== 'value_replace' && PROTECTED_INIT_KEYS_RE.test(entry.oldValue)) {
       throw new Error(`Clé système critique interdite : « ${entry.oldValue} ».`);
     }
@@ -1146,7 +1437,8 @@ export function selectActiveInitEntries(
     e.enabled &&
     e.newValue.length > 0 &&
     e.newValue !== e.oldValue &&
-    byteLengthUtf8(e.newValue) <= e.maxBytes;
+    byteLengthUtf8(e.newValue) <= e.maxBytes &&
+    (e.kind !== 'arm64_sso' || (e.insnEdits?.length ?? 0) > 0);
 
   if (mode === 'nop') {
     return nopEntries.filter(

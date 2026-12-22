@@ -590,3 +590,121 @@ test('ARM64 BL→NOP scanner detects safe model call site, flags X0-used ctor as
   );
 });
 
+test('ARM64 MOVZ/MOVK SSO detector matches real Lunaris-AOSP 3.14 raphael opcodes and patches exact 8 instructions to tucana', () => {
+  const buildImage = (includeLenTags: boolean) => {
+    const img = new Uint8Array(0x2200);
+    const dv = new DataView(img.buffer);
+
+    // ELF64 LE AArch64 header
+    img.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+    dv.setUint16(18, 183, true); // EM_AARCH64
+    dv.setBigUint64(32, 64n, true); // e_phoff
+    dv.setUint16(54, 56, true); // e_phentsize
+    dv.setUint16(56, 2, true); // e_phnum
+
+    // PT_LOAD[0]: RX .text at 0x1000..0x1100
+    dv.setUint32(64, 1, true);
+    dv.setUint32(68, 5, true); // PF_R | PF_X
+    dv.setBigUint64(72, 0x1000n, true);
+    dv.setBigUint64(80, 0x1000n, true);
+    dv.setBigUint64(96, 0x100n, true);
+
+    // PT_LOAD[1]: R .rodata at 0x2000..0x2200
+    const ph1 = 64 + 56;
+    dv.setUint32(ph1, 1, true);
+    dv.setUint32(ph1 + 4, 4, true); // PF_R
+    dv.setBigUint64(ph1 + 8, 0x2000n, true);
+    dv.setBigUint64(ph1 + 16, 0x2000n, true);
+    dv.setBigUint64(ph1 + 32, 0x200n, true);
+
+    // Exact instruction sequence from user's real /storage/emulated/0/AA-ROM-PORT/init (0x12bfa4..0x12bfc8)
+    const seq: Array<[number, number]> = [
+      [0x1004, includeLenTags ? 0x528001c8 : 0xd503201f], // MOVZ W8,  #0x000e (len=7)
+      [0x1008, 0x39012268], // STRB W8, [X19, #0x48]
+      [0x100c, includeLenTags ? 0x528001dc : 0xd503201f], // MOVZ W28, #0x000e (len=7 copy INDIA)
+      [0x1010, 0x528c2e48], // MOVZ W8,  #0x6172 ("ra")
+      [0x1014, 0x72ad0e08], // MOVK W8,  #0x6870, lsl#16 ("ph")
+      [0x1018, 0xb8049268], // STUR W8, [X19, #0x49]
+      [0x101c, 0x528c2e58], // MOVZ W24, #0x6172 ("ra" copy INDIA)
+      [0x1020, 0x72ad0e18], // MOVK W24, #0x6870, lsl#16 ("ph" copy INDIA)
+      [0x1024, 0x528c2d14], // MOVZ W20, #0x6168 ("ha")
+      [0x1028, 0x72ad8cb4], // MOVK W20, #0x6c65, lsl#16 ("el")
+      [0x102c, 0xb9004e74], // STR  W20, [X19, #0x4c]
+    ];
+    for (const [off, insn] of seq) {
+      dv.setUint32(off, insn, true);
+    }
+
+    // Standalone Mi 9T Pro + untouched embedded fingerprint in .rodata
+    const rodataStr =
+      '\0Mi 9T Pro\0Xiaomi/raphael/raphael:11/RKQ1.200826.002/V12.5.2.0.RFKMIXM:user/release-keys\0';
+    img.set(new TextEncoder().encode(rodataStr), 0x2000);
+    return img;
+  };
+
+  // 1. Full real-hardware sequence with SSO length tags
+  const img = buildImage(true);
+  const scan = scanInitBinary(img, TUCANA_DEVICE_PROFILE, 'init');
+
+  assert.equal(scan.isElf, true);
+  assert.equal(scan.isArm64Elf, true);
+
+  const modelEntry = scan.entries.find((e) => e.oldValue === 'Mi 9T Pro');
+  const ssoEntry = scan.entries.find((e) => e.kind === 'arm64_sso');
+  assert.ok(modelEntry, 'Expected standalone Mi 9T Pro entry');
+  assert.ok(ssoEntry, 'Expected ARM64 MOVZ/MOVK arm64_sso entry for raphael');
+
+  assert.equal(modelEntry.newValue, 'MiCC9 Pro');
+  assert.equal(ssoEntry.oldValue, 'raphael');
+  assert.equal(ssoEntry.newValue, 'tucana');
+  assert.equal(ssoEntry.maxBytes, 7);
+  assert.equal(ssoEntry.occurrences, 2); // GLOBAL + INDIA
+  assert.equal(ssoEntry.refRisk, 'safe');
+  assert.equal(ssoEntry.enabled, true);
+  assert.equal(ssoEntry.insnEdits?.length, 8);
+
+  const active = selectActiveInitEntries('replace', scan.keyEntries, scan.entries, scan.nopEntries);
+  assert.equal(active.length, 2);
+
+  const patched = patchInitBinary(img, active);
+  assert.equal(patched.bytes.byteLength, img.byteLength);
+  assert.equal(patched.appliedEntries, 2);
+
+  // Verify byte-exact opcodes matching our verified Termux patch
+  const pdv = new DataView(patched.bytes.buffer);
+  assert.equal(pdv.getUint32(0x1004, true), 0x52800188); // MOVZ W8,  #0x000c
+  assert.equal(pdv.getUint32(0x100c, true), 0x5280019c); // MOVZ W28, #0x000c
+  assert.equal(pdv.getUint32(0x1010, true), 0x528eae88); // MOVZ W8,  #0x7574 ("tu")
+  assert.equal(pdv.getUint32(0x1014, true), 0x72ac2c68); // MOVK W8,  #0x6163 ("ca")
+  assert.equal(pdv.getUint32(0x101c, true), 0x528eae98); // MOVZ W24, #0x7574 ("tu")
+  assert.equal(pdv.getUint32(0x1020, true), 0x72ac2c78); // MOVK W24, #0x6163 ("ca")
+  assert.equal(pdv.getUint32(0x1024, true), 0x528dcc34); // MOVZ W20, #0x6e61 ("an")
+  assert.equal(pdv.getUint32(0x1028, true), 0x72a00c34); // MOVK W20, #0x0061 ("a\0")
+  // Untouched spacer stores
+  assert.equal(pdv.getUint32(0x1008, true), 0x39012268);
+  assert.equal(pdv.getUint32(0x1018, true), 0xb8049268);
+  assert.equal(pdv.getUint32(0x102c, true), 0xb9004e74);
+
+  // Verify MiCC9 Pro replaced & embedded fingerprint strictly untouched
+  const roText = new TextDecoder('ascii').decode(patched.bytes.slice(0x2000, 0x2090));
+  assert.ok(roText.includes('\0MiCC9 Pro\0'));
+  assert.ok(roText.includes('Xiaomi/raphael/raphael:11/RKQ1.200826.002/V12.5.2.0.RFKMIXM:user/release-keys'));
+
+  // 2. Tampered expectedHex aborts cleanly without mutating bytes
+  const tamperedEdits = ssoEntry.insnEdits!.map((ed, idx) =>
+    idx === 2 ? { ...ed, expectedHex: 'deadbeef' } : ed
+  );
+  assert.throws(() =>
+    patchInitBinary(img, [{ ...ssoEntry, insnEdits: tamperedEdits }])
+  );
+  // Verify input buffer was not mutated
+  assert.equal(new DataView(img.buffer).getUint32(0x1004, true), 0x528001c8);
+
+  // 3. Missing 0x000e SSO length tag flags entry as caution & disabled by default
+  const noLenImg = buildImage(false);
+  const noLenScan = scanInitBinary(noLenImg, TUCANA_DEVICE_PROFILE, 'init');
+  const noLenSso = noLenScan.entries.find((e) => e.kind === 'arm64_sso');
+  assert.ok(noLenSso, 'Still detected when MOVZ/MOVK cluster exists');
+  assert.equal(noLenSso.refRisk, 'caution');
+  assert.equal(noLenSso.enabled, false);
+});
