@@ -263,7 +263,7 @@ test('scanInitBinary and patchInitBinary safely patch standalone ELF C strings w
   const miuiEntry = scan.entries.find((e) => e.oldValue === 'V12.5.2.0.RFKMIXM')!;
   assert.equal(raphEntry.newValue, 'tucana');
   assert.equal(raphEntry.maxBytes, 7);
-  assert.equal(modelEntry.newValue, 'MiNote 10');
+  assert.equal(modelEntry.newValue, 'MiCC9 Pro');
   assert.equal(modelEntry.maxBytes, 9);
   assert.equal(miuiEntry.newValue, 'V13.0.2.0.RFDMIXM');
   assert.equal(miuiEntry.maxBytes, 17);
@@ -276,7 +276,7 @@ test('scanInitBinary and patchInitBinary safely patch standalone ELF C strings w
   const patchedBody = new TextDecoder('ascii').decode(patched.bytes.slice(64));
   // Standalone strings replaced & NUL padded; embedded fingerprint untouched!
   assert.ok(patchedBody.includes('\0tucana\0\0'));
-  assert.ok(patchedBody.includes('\0MiNote 10\0'));
+  assert.ok(patchedBody.includes('\0MiCC9 Pro\0'));
   assert.ok(patchedBody.includes('\0V13.0.2.0.RFDMIXM\0'));
   assert.ok(patchedBody.includes('Xiaomi/raphael/raphael:11/RKQ1:user/release-keys'));
 
@@ -376,7 +376,7 @@ test('ELF64 AArch64 scanner decodes ADRP+ADD refs and neutralizes only Model & B
   assert.ok(patchedRodata.includes('\0bluetooth.device.default_name\0'), 'bluetooth key stays intact');
   assert.ok(patchedRodata.includes('\0ro.product.device\0'), 'device key stays intact');
   assert.ok(patchedRodata.includes('\0ro.product.cpu.abi\0'), 'cpu.abi stays intact');
-  assert.ok(patchedRodata.includes('\0MiNote 10\0'), 'Display model replaced cleanly');
+  assert.ok(patchedRodata.includes('\0MiCC9 Pro\0'), 'Display model replaced cleanly');
 });
 
 test('neutralize mode combines key redirection with standalone Mi 9T Pro fallback and covers vendor/odm/mod_device', () => {
@@ -429,15 +429,15 @@ test('neutralize mode combines key redirection with standalone Mi 9T Pro fallbac
   assert.equal(scan.keyEntries.find((k) => k.oldValue === 'ro.product.mod_device')?.enabled, false);
   assert.equal(scan.keyEntries.find((k) => k.oldValue === 'model')?.enabled, false);
 
-  // Compact suggestion for 9-byte "Mi 9T Pro" slot when profile is "Xiaomi Mi Note 10 Pro"
+  // Default 9-byte tucana suggestion is MiCC9 Pro (avoids 0/o ambiguity)
   const modelVal = scan.entries.find((e) => e.oldValue === 'Mi 9T Pro')!;
-  assert.equal(modelVal.newValue, 'Note10Pro');
+  assert.equal(modelVal.newValue, 'MiCC9 Pro');
 
-  // Safe default ("replace" mode) patches ONLY the display string "Mi 9T Pro" -> "Note10Pro"
+  // Safe default ("replace" mode) patches ONLY the display string "Mi 9T Pro" -> "MiCC9 Pro"
   const safeValueOnly = selectActiveInitEntries('replace', scan.keyEntries, scan.entries);
   assert.equal(safeValueOnly.length, 1);
   assert.equal(safeValueOnly[0].oldValue, 'Mi 9T Pro');
-  assert.equal(safeValueOnly[0].newValue, 'Note10Pro');
+  assert.equal(safeValueOnly[0].newValue, 'MiCC9 Pro');
 
   const patched = patchInitBinary(img, safeValueOnly);
   assert.equal(patched.bytes.byteLength, img.byteLength);
@@ -445,8 +445,19 @@ test('neutralize mode combines key redirection with standalone Mi 9T Pro fallbac
   assert.ok(patchedText.includes('\0ro.product.\0'), 'ro.product. prefix must stay intact');
   assert.ok(patchedText.includes('\0ro.vendor.product.model\0'), 'property keys untouched');
   assert.ok(patchedText.includes('\0ro.product.mod_device\0'), 'property keys untouched');
-  assert.ok(patchedText.includes('\0Note10Pro\0'));
+  assert.ok(patchedText.includes('\0MiCC9 Pro\0'));
   assert.ok(!patchedText.includes('\0Mi 9T Pro\0'));
+
+  // Re-scanning an already-patched init containing "MiNote 1o" fixes it cleanly to "MiCC9 Pro"
+  const typoScan = scanInitBinary(
+    new Uint8Array([...new Uint8Array([0x7f, 0x45, 0x4c, 0x46]), ...new Uint8Array(60), ...new TextEncoder().encode('\0MiNote 1o\0')]),
+    TUCANA_DEVICE_PROFILE,
+    'init'
+  );
+  const typoEntry = typoScan.entries.find((e) => e.oldValue === 'MiNote 1o');
+  assert.ok(typoEntry);
+  assert.equal(typoEntry.newValue, 'MiCC9 Pro');
+  assert.equal(typoEntry.enabled, true);
 
   // Verify build.prop catches ro.vendor.product.model & bluetooth.device.default_name
   const bpHits = buildSurgicalPlan(

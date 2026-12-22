@@ -808,6 +808,7 @@ _LIBINIT_MARKER_BYTES = (
     b"ro.product.mod_device",
     b"persist.sys.device_name",
     b"Mi 9T Pro",
+    b"MiNote 1o",
     b"Mi 9T",
     b"Redmi K20 Pro",
     b"Redmi K20",
@@ -820,7 +821,7 @@ _LIBINIT_MAX_READ_BYTES = 16 * 1024 * 1024
 
 _ELF_HEADER_MIN_GUARD = 64
 _INIT_SLOT_CODENAMES = (b"raphael", b"raphaelin", b"davinci", b"davinciin")
-_INIT_SLOT_MODELS = (b"Mi 9T Pro", b"Mi 9T", b"Redmi K20 Pro", b"Redmi K20")
+_INIT_SLOT_MODELS = (b"Mi 9T Pro", b"MiNote 1o", b"Mi 9T", b"Redmi K20 Pro", b"Redmi K20")
 _PROTECTED_INIT_KEYS_RE = re.compile(
     r"cpu|first_api_level|property_source_order|version\.sdk|vndk|setupwizard|persist\.sys\.pif|selinux|security_patch",
     re.IGNORECASE,
@@ -1358,7 +1359,7 @@ def _detect_libinit_in_init(project_dir: Path) -> Dict:
 
         has_model_or_miui = any(
             s in found
-            for s in ("Mi 9T Pro", "Mi 9T", "Redmi K20 Pro", "Redmi K20", "Mi Note 10", "Mi Note 10 Pro")
+            for s in ("Mi 9T Pro", "MiNote 1o", "Mi 9T", "Redmi K20 Pro", "Redmi K20", "Mi Note 10", "Mi Note 10 Pro")
         ) or any(_LIBINIT_MIUI_RE.fullmatch(s.encode("ascii", errors="ignore")) for s in found)
         override_keys = {
             "bluetooth.device.default_name",

@@ -19,6 +19,7 @@ const MIUI_VERSION_RE = /V\d+\.\d+\.\d+\.\d+\.[A-Z]{7}/g;
 const STANDALONE_CODENAME_CANDIDATES = ['raphael', 'raphaelin', 'davinci', 'davinciin'] as const;
 const STANDALONE_MODEL_CANDIDATES = [
   'Mi 9T Pro',
+  'MiNote 1o',
   'Mi 9T',
   'Redmi K20 Pro',
   'Redmi K20',
@@ -675,6 +676,19 @@ function fitSuggestionToBytes(preferred: string, maxBytes: number): {
   };
 }
 
+function fitModelSuggestion(preferred: string, maxBytes: number, codename: string): {
+  value: string;
+  note: string;
+} {
+  if (codename.toLowerCase() === 'tucana' && maxBytes === 9) {
+    return {
+      value: 'MiCC9 Pro',
+      note: 'Nom exact MiCC9 Pro (9/9 o) pour tucana — remplace l’emplacement sans troncature ni confusion 0/o.',
+    };
+  }
+  return fitSuggestionToBytes(preferred, maxBytes);
+}
+
 function findStandaloneMiuiStrings(bytes: Uint8Array): Map<string, number[]> {
   const out = new Map<string, number[]>();
   const raw = utf8Decoder.decode(bytes);
@@ -812,7 +826,7 @@ export function scanInitBinary(
     if (standaloneOffsets.length > 0 && !seenVal.has(model)) {
       seenVal.add(model);
       const maxBytes = byteLengthUtf8(model);
-      const sug = fitSuggestionToBytes(profile.model, maxBytes);
+      const sug = fitModelSuggestion(profile.model, maxBytes, profile.codename);
       const vaddrs: number[] = [];
       if (canAnalyzeRefs) {
         for (const off of standaloneOffsets) {
@@ -988,7 +1002,7 @@ export function hydrateInitSlotSuggestions(
       suggested = fit.value;
       note = fit.note;
     } else if (STANDALONE_MODEL_CANDIDATES.some((m) => m.toLowerCase() === oldLow)) {
-      const fit = fitSuggestionToBytes(profile.model, slot.maxBytes);
+      const fit = fitModelSuggestion(profile.model, slot.maxBytes, profile.codename);
       suggested = fit.value;
       note = fit.note;
     } else if (/^V\d+\.\d+\.\d+\.\d+\.[A-Z]{7}$/.test(slot.oldValue)) {

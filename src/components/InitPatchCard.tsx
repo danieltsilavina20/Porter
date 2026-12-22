@@ -83,7 +83,7 @@ export function InitPatchCard({
     initNopEntries
   ).length;
   const modelFallbackEntries = initValueEntries.filter((e) =>
-    /^(mi 9t pro|mi 9t|redmi k20 pro|redmi k20)$/i.test(e.oldValue)
+    /^(mi 9t pro|minote 1o|mi 9t|redmi k20 pro|redmi k20)$/i.test(e.oldValue)
   );
 
   const isDesktopProjectWithInit =
