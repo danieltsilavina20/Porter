@@ -640,6 +640,16 @@ export function SourcesView({
                     className="w-full rounded-lg border border-[#D1D5DB] px-3 py-1.5 font-mono text-[13px] text-[#111827]"
                   />
                 </label>
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-[12px] font-medium text-[#4B5563]">Mainteneur / « Who’s to blame » (optionnel)</span>
+                  <input
+                    type="text"
+                    value={profile.maintainer ?? ''}
+                    onChange={(e) => onUpdateProfile({ maintainer: e.target.value })}
+                    placeholder="ex. Daniel (laisse ro.lunaris.maintainer intact si vide)"
+                    className="w-full rounded-lg border border-[#D1D5DB] px-3 py-1.5 text-[13px] text-[#111827]"
+                  />
+                </label>
               </div>
               <label className="block space-y-1 text-[13px]">
                 <span className="text-[12px] font-medium text-[#4B5563]">Build description (optionnel)</span>

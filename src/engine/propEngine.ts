@@ -87,11 +87,13 @@ const IDENTITY_BRAND_REGEX =
 
 const IDENTITY_FLAVOR_REGEX = /^ro\.build\.flavor$/i;
 const IDENTITY_DESC_REGEX = /^ro\.build\.description$/i;
+const MAINTAINER_KEY_REGEX =
+  /^ro\.(lunaris|lineage|crdroid|evolution|pixel|aospa|derp|cherish|arrow|spark|rising|project|havoc|corvus|matrixx|superior|alphadroid|bliss)\.maintainer$/i;
 
 const PROTECTED_SETUP_WIZARD_REGEX = /^(ro\.setupwizard\.|setupwizard\.)/i;
 
 const PROTECTED_BOOT_REGEX =
-  /^ro\.(system|product|system_ext|system_dlkm|vendor|vendor_dlkm|odm|odm_dlkm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package|maintainer)|^ro\.(lineage|crdroid|evolution)\.build/i;
+  /^ro\.(system|product|system_ext|system_dlkm|vendor|vendor_dlkm|odm|odm_dlkm)?\.?build\.(version\.(sdk|sdk_full|release|release_or_codename|release_or_preview_display|preview_sdk|codename|all_codenames|known_codenames|security_patch|incremental|min_supported_target_sdk|base_os)|fingerprint|id|tags|type|date|date\.utc|user|host)$|^ro\.build\.(fingerprint|display\.id|id|tags|type|date|date\.utc|user|host|version\..*|characteristics|backported_fixes\..*)$|^ro\.product\.cpu\.abilist|^ro\.product\.cpu\.abi$|^ro\.(vndk\.version|llndk\.api_level|board\.api_level|vendor\.api_level|product\.first_api_level|treble\.enabled|apex\.updatable|boot\.dynamic_partitions|product\.page_size|product\.cpu\.pagesize\.max|product\.build\.16k_page\.enabled|control_privapp_permissions|actionable_compatible_property\.enabled|secure|adb\.secure|debuggable|force\.debuggable)$|^dalvik\.vm\.|^pm\.dexopt\.|^apexd\.config\.|^ro\.dalvik\.vm\.|^ro\.cp_system_other_odex$|^ro\.lunaris\.(build|display|version|package)|^ro\.(lineage|crdroid|evolution)\.build/i;
 
 const HARDWARE_CAUTION_REGEX =
   /^ro\.netflix\.bsp_rev$|^ro\.bpf\.kver_override$|^ro\.sf\.lcd_density$|^persist\.sys\.hbmservice_file$|^persist\.sys\.udfps\.|^persist\.vendor\.audio|^audio\.offload\.|^vendor\.camera\.|^camera\.disable_zsl_mode$|^persist\.vendor\.camera\.|^persist\.vendor\.cne\.|^persist\.vendor\.dpm\.|^persist\.vendor\.color\.|^persist\.vendor\.ssr\.|^ro\.vendor\.qti\.|^debug\.gralloc\.|^debug\.sf\.|^ro\.surface_flinger\.uclamp|^persist\.data\.|^persist\.rmnet\.|^persist\.dbg\.(volte|vt|wfc)_avail_ovr$|^ro\.hardware\.|^ro\.soc\.|^ro\.board\.platform$|^ro\.chipname$/i;
@@ -330,6 +332,13 @@ function resolveIdentityProposal(
 }
 
 function describeKeyForHumans(key: string): { label: string; reason: string } {
+  if (MAINTAINER_KEY_REGEX.test(key)) {
+    return {
+      label: 'Mainteneur affiché (« Who’s to blame »)',
+      reason:
+        'Purement cosmétique : sans impact sur le démarrage, Setup Wizard ou Play Integrity. Cochez et saisissez votre nom pour le personnaliser.',
+    };
+  }
   if (isRomDeviceKey(key)) {
     return {
       label: 'Nom interne de l’appareil pour la custom ROM',
@@ -529,6 +538,29 @@ export function buildSurgicalPlan(
           label: info.label,
           reason: info.reason,
           riskLevel: isDesc ? 'caution' : 'safe',
+        });
+        continue;
+      }
+
+      // 2b) Optional cosmetic ROM maintainer key (e.g. ro.lunaris.maintainer = "Who's to blame")
+      if (MAINTAINER_KEY_REGEX.test(line.key)) {
+        const desiredMaintainer = (profile.maintainer ?? '').trim();
+        const hasCustom =
+          desiredMaintainer.length > 0 && desiredMaintainer !== line.value.trim();
+        hits.push({
+          id,
+          partition,
+          lineNumber: line.lineNumber,
+          key: line.key,
+          currentValue: line.value,
+          proposedValue: hasCustom ? desiredMaintainer : line.value,
+          valueSource: hasCustom ? 'profile' : 'none',
+          zone: 'identity',
+          enabled: hasCustom,
+          locked: false,
+          label: info.label,
+          reason: info.reason,
+          riskLevel: 'safe',
         });
         continue;
       }

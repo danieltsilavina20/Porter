@@ -708,3 +708,37 @@ test('ARM64 MOVZ/MOVK SSO detector matches real Lunaris-AOSP 3.14 raphael opcode
   assert.equal(noLenSso.refRisk, 'caution');
   assert.equal(noLenSso.enabled, false);
 });
+
+test('ro.lunaris.maintainer (Who\'s to blame) is unlocked as optional cosmetic identity key and patches cleanly', () => {
+  const hits = buildSurgicalPlan(PRELOADED_TARGET_USER_AUDIT, TUCANA_DEVICE_PROFILE, null);
+  const maint = hits.find((h) => h.key === 'ro.lunaris.maintainer');
+  assert.ok(maint, 'Expected ro.lunaris.maintainer in surgical plan');
+  assert.equal(maint.zone, 'identity');
+  assert.equal(maint.locked, false);
+  assert.equal(maint.enabled, false);
+  assert.equal(maint.currentValue, 'Chethan');
+
+  const edited = hits.map((h) =>
+    h.id === maint.id ? { ...h, enabled: true, customValue: 'Daniel' } : h
+  );
+  const { replacements } = buildPatchPayload(edited);
+  assert.equal(replacements.system?.['ro.lunaris.maintainer'], 'Daniel');
+
+  const orig = PRELOADED_TARGET_USER_AUDIT.rawBuildProps.system!;
+  const patched = patchBuildPropContentExact(orig, replacements.system ?? {});
+  assert.ok(patched.includes('ro.lunaris.maintainer=Daniel'));
+  assert.ok(!patched.includes('ro.lunaris.maintainer=Chethan'));
+  assert.equal(patched.split('\n').length, orig.split('\n').length);
+
+  // When profile.maintainer is set in Sources -> Profil, it auto-proposes & auto-enables
+  const hitsWithProfileMaint = buildSurgicalPlan(
+    PRELOADED_TARGET_USER_AUDIT,
+    { ...TUCANA_DEVICE_PROFILE, maintainer: 'Daniel' },
+    null
+  );
+  const autoMaint = hitsWithProfileMaint.find((h) => h.key === 'ro.lunaris.maintainer');
+  assert.ok(autoMaint);
+  assert.equal(autoMaint.enabled, true);
+  assert.equal(autoMaint.proposedValue, 'Daniel');
+  assert.equal(autoMaint.valueSource, 'profile');
+});

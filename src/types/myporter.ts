@@ -53,6 +53,7 @@ export interface DeviceProfile {
   lcdDensity?: string;
   screenSpec?: string;
   androidBaseVersion?: string;
+  maintainer?: string;
   extractedProps: Record<string, string>;
   notes: string[];
   updatedAt: string;
